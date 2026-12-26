@@ -125,6 +125,24 @@ if true_long_double and ducc0.__wrapper__ != "nanobind":
     dtypes += [np.longdouble]
 
 
+@pmp("n", (257, 263, 521, 1031, 2053, 16381, 16411))
+@pmp("dtype", (np.float32, np.float64))
+def test_bluestein_endpoints(n, dtype):
+    # At n=257 both endpoint lags meet at the same circular index.
+    # The last impulse exposes a phase error at that index in either direction.
+    x = np.zeros(n, dtype=ctype[dtype])
+    x[-1] = 1
+    ref = np.exp(2j*np.pi*np.arange(n)/n)
+    for forward in (True, False):
+        y = x.copy()
+        fft.c2c(y, forward=forward, out=y)
+        _assert_close(y, ref if forward else ref.conj(), 8*tol[dtype])
+    h = fft.r2c(x.real)
+    _assert_close(h, ref[:n//2+1], 8*tol[dtype])
+    _assert_close(fft.c2r(h, lastsize=n, forward=False, inorm=2),
+                  x.real, 8*tol[dtype])
+
+
 @pmp("len", len1D)
 @pmp("inorm", [0, 1, 2])
 @pmp("dtype", dtypes)

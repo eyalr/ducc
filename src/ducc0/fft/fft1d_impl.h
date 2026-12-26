@@ -61,6 +61,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <memory>
 #include <cstddef>
+#include <cstring>
 #include <algorithm>
 #include <functional>
 #include <type_traits>
@@ -1077,6 +1078,11 @@ template <typename Tfs> class cfftpg: public cfftpass<Tfs>
     POCKETFFT_EXEC_DISPATCH
   };
 
+// The scalar radix-4 pass writes to the second workspace block, so its
+// input may occupy the first block. Keep this test shared with make_pass.
+template<typename Tfs> constexpr bool use_vecpass(size_t n)
+  { return simd_exists<Tfs,4> && (n>300) && (n<=100000) && ((n&3)==0); }
+
 template <typename Tfs> class cfftpblue: public cfftpass<Tfs>
   {
   private:
@@ -1086,8 +1092,23 @@ template <typename Tfs> class cfftpblue: public cfftpass<Tfs>
     const size_t ip2;
     const Tcpass<Tfs> subplan;
     aligned_array<Tcs> wa, bk, bkf;
-    size_t bufsz;
+    size_t bufsz, suboffset;
     bool need_cpy;
+
+    static size_t conv_size(size_t n, bool vectorize)
+      {
+      auto len = util1d::good_size_cmplx(2*n-1);
+      // For a single transform, prefer a 5-smooth length that enables
+      // cfftp_vecpass. The 32K cap avoids exceeding the FFT plan cache limit.
+      if constexpr (simd_exists<Tfs,4>)
+        if (vectorize && (len&3) && (len>300) && (len<=32768))
+          {
+          // The two endpoint chirps agree at lag +/-(n-1).
+          auto alt = util1d::good_size_real(2*(n-1),4);
+          if (use_vecpass<Tfs>(alt) && (alt<=32768)) return alt;
+          }
+      return len;
+      }
 
     auto WA(size_t x, size_t i) const
       { return wa[i-1+x*(ido-1)]; }
@@ -1099,7 +1120,7 @@ template <typename Tfs> class cfftpblue: public cfftpass<Tfs>
       static const auto ti=tidx<Tcd *>();
       Tcd *akf = buf;
       Tcd *akf2 = subplan->needs_copy() ? (buf+ip2) : akf;
-      Tcd *subbuf = akf2+ip2;
+      Tcd *subbuf = buf+suboffset;
 
       auto CH = [ch,this](size_t a, size_t b, size_t c) -> Tcd&
         { return ch[a+ido*(b+l1*c)]; };
@@ -1167,7 +1188,7 @@ template <typename Tfs> class cfftpblue: public cfftpass<Tfs>
   public:
     cfftpblue(size_t l1_, size_t ido_, size_t ip_, const Troots<Tfs> &roots,
       bool vectorize=false)
-      : l1(l1_), ido(ido_), ip(ip_), ip2(util1d::good_size_cmplx(ip*2-1)),
+      : l1(l1_), ido(ido_), ip(ip_), ip2(conv_size(ip,vectorize)),
         subplan(cfftpass<Tfs>::make_pass(ip2, vectorize)), wa((ip-1)*(ido-1)),
         bk(ip), bkf(ip2/2+1)
       {
@@ -1207,7 +1228,11 @@ template <typename Tfs> class cfftpblue: public cfftpass<Tfs>
         bkf[i] = res[i];
 
       need_cpy = l1>1;
-      bufsz = ip2*(1+subplan->needs_copy()) + subplan->bufsize();
+      // During execution the chirped samples can use the first vector
+      // workspace block. The radix-4 pass reads them before it is reused.
+      suboffset = (vectorize && use_vecpass<Tfs>(ip2)) ?
+        0 : ip2*(1+subplan->needs_copy());
+      bufsz = suboffset + subplan->bufsize();
       }
 
     virtual size_t bufsize() const { return bufsz; }
@@ -1697,12 +1722,15 @@ template <size_t vlen, typename Tfs> class cfftp_vecpass: public cfftpass<Tfs>
       static const auto ticv = tidx<Tcv *>();
       auto res2 = static_cast<Tcv *>(vpass->exec(ticv,
         cc2, ch2, buf2, fwd, nthreads));
-// de-SIMDify, can be done pseudo-inplace
+// Bluestein may pass cc == sbuf. Read the entire group before writing
+// it back. Alignment rounding can only move cc2 forward relative to cc.
       for (size_t i=0; i<ip/vlen; ++i)
         {
         Tcv tmp = res2[i];
+        Tcs packed[vlen];
         for (size_t j=0; j<vlen; ++j)
-          cc[i*vlen+j] = Tcs(tmp.r[j], tmp.i[j]);
+          packed[j] = Tcs(tmp.r[j], tmp.i[j]);
+        std::memcpy(cc+i*vlen, packed, sizeof(packed));
         }
       return cc;
       }
@@ -1742,15 +1770,9 @@ template<typename Tfs> Tcpass<Tfs> cfftpass<Tfs>::make_pass(size_t l1,
   {
   MR_assert(ip>=1, "no zero-sized FFTs");
   // do we have an 1D vectorizable FFT?
-  if (vectorize && (ip>300)&& (ip<=100000) && (l1==1) && (ido==1))
-    {
-//    constexpr auto vlen = native_simd<Tfs>::size();
-//    if constexpr(vlen>=4)
-    constexpr auto vlen = 4;
-    if constexpr(simd_exists<Tfs,vlen>)
-      if ((ip&(vlen-1))==0)
-        return make_shared<cfftp_vecpass<vlen,Tfs>>(ip, roots);
-    }
+  if constexpr (simd_exists<Tfs,4>)
+    if (vectorize && (l1==1) && (ido==1) && use_vecpass<Tfs>(ip))
+      return make_shared<cfftp_vecpass<4,Tfs>>(ip, roots);
 
   if (ip==1) return make_shared<cfftp1<Tfs>>();
   auto factors=cfftpass<Tfs>::factorize(ip);
