@@ -867,6 +867,82 @@ template<typename T> void c2c_fourstep(const cfmav<Cmplx<T>> &in,
   const vfmav<Cmplx<T>> &out, size_t axis, size_t n1, bool forward, T fct,
   size_t nthreads);
 
+/* Short trailing axes of a C-contiguous complex array. Process whole
+   transforms in tiles, so the intermediate results stay in cache. Each
+   axis is a single codelet and needs no plan or scratch buffer. */
+template<size_t R, bool fwd, typename T> DUCC0_NOINLINE void short_axis(
+  const Cmplx<T> *src, Cmplx<T> *dst, size_t n, size_t stride, T fct)
+  {
+  auto line = [&](size_t i, size_t step) DUCC0_LAMBDA_INLINE
+    {
+    array<Cmplx<T>,R> x;
+    for (size_t j=0; j<R; ++j) x[j] = src[i+j*step];
+    dft<R,fwd,T>(x);
+    if (fct!=T(1))
+      for (auto &z: x) z *= fct;
+    for (size_t j=0; j<R; ++j) dst[i+j*step] = x[j];
+    };
+  if (stride==1)
+    for (size_t i=0; i<n; i+=R) line(i, 1);
+  else
+    for (size_t i=0; i<n; i+=R*stride)
+      for (size_t j=0; j<stride; ++j) line(i+j, stride);
+  }
+
+template<typename T> DUCC0_NOINLINE bool short_axes(const cfmav<Cmplx<T>> &in,
+  const vfmav<Cmplx<T>> &out, const shape_t &axes, bool forward, T fct, size_t nthreads)
+  {
+  // Axis numbers are distinct and valid. Any order of the suffix works.
+  constexpr size_t tile_points = 16384/sizeof(Cmplx<T>);
+  auto dispatch = [](size_t len, auto f)
+    {
+    // For single precision, SIMD over lines wins on batches of length 8.
+    if constexpr (is_same_v<T,float>) return with_value<2,3,4,5>(len, f);
+    else return with_value<2,3,4,5,8>(len, f);
+    };
+  size_t volume = 1;
+  for (auto ax: axes)
+    {
+    size_t len = in.shape(ax);
+    if ((ax<in.ndim()-axes.size()) || !dispatch(len, [](auto){})) return false;
+    volume *= len;
+    if (volume>tile_points) return false;
+    }
+  if (!in.contiguous() || !out.contiguous()) return false;
+  size_t count = in.size()/volume;
+  size_t tile = tile_points/volume;
+  size_t nt = (nthreads==1) ? 1 : util::best_threads(
+    util::pass_time_ns(in.size()*sizeof(Cmplx<T>))*double(axes.size()),
+    min(count, adjust_nthreads(nthreads)));
+  if (util::trace())
+    util::trace_line("short c2c: "+to_string(count)+" transforms of "+to_string(volume)
+      +" points, "+to_string(nt)+" threads");
+  auto work = [&](size_t lo, size_t hi)
+    {
+    for (size_t b=lo; b<hi; b+=tile)
+      {
+      size_t n = min(tile, hi-b)*volume;
+      const auto *src = in.data()+b*volume;
+      auto *dst = out.data()+b*volume;
+      T scale = fct;
+      for (auto ax: axes)
+        {
+        dispatch(in.shape(ax), [&](auto r)
+          {
+          size_t stride = size_t(in.stride(ax));
+          if (forward) short_axis<r,true>(src, dst, n, stride, scale);
+          else short_axis<r,false>(src, dst, n, stride, scale);
+          });
+        scale = T(1);
+        src = dst;
+        }
+      }
+    };
+  if (nt==1) work(0, count);
+  else execParallel(count, nt, std::ref(work));
+  return true;
+  }
+
 /* The transforms along axes, one axis after the other: the first reads in,
    the others work on out in place. c2c along a strided axis may run as a
    four-step transform (fourstep_n1). */
@@ -888,6 +964,8 @@ DUCC0_NOINLINE void general_nd_axes(const cfmav<T> &in, const vfmav<T> &out,
         if (in.stride(ax[i])==1)
           { swap(ax[0], ax[i]); break; }
     }
+  if constexpr (is_same_v<Exec,ExecC2C>)
+    if ((ax.size()>1) && short_axes(in, out, ax, exec.forward, fct, nthreads)) return;
   shared_ptr<Tplan> plan, vplan;
   for (size_t iax=0; iax<ax.size(); ++iax)
     {

@@ -165,6 +165,28 @@ def test_c2c_impulse_permutation(n, dtype):
         _assert_close(fft.c2c(x[-1], forward=forward), expected[-1], 8*tol[dtype])
 
 
+@pmp("shp, axes", [((73, 3, 3, 3, 3, 3), (1, 2, 3, 4, 5)),
+                   ((7, 2, 5, 3, 4), (2, 4, 1, 3)),
+                   ((2, 8, 8, 4, 4), (4, 3, 2, 1)),
+                   ((2, 3, 4, 5), (1, 3))])
+@pmp("dtype", [np.float32, np.float64])
+@pmp("inorm", [0, 1, 2])
+def test_c2c_short_axes(shp, axes, dtype, inorm):
+    # Check the bin order and scale directly, including a partial last tile,
+    # permuted axes, and a non-trailing set of axes.
+    rng = np.random.default_rng(42)
+    x = (rng.normal(size=shp) + 1j*rng.normal(size=shp)).astype(ctype[dtype])
+    for forward in (True, False):
+        func = np.fft.fftn if forward else np.fft.ifftn
+        norm = ("backward", "ortho", "forward")[inorm if forward else 2-inorm]
+        ref = func(x.astype(np.complex128), axes=axes, norm=norm)
+        y = fft.c2c(x, axes=axes, forward=forward, inorm=inorm, nthreads=2)
+        _assert_close(y, ref, 8*tol[dtype])
+        y = x.copy()
+        fft.c2c(y, axes=axes, forward=forward, inorm=inorm, out=y)
+        _assert_close(y, ref, 8*tol[dtype])
+
+
 @pmp("len", len1D)
 @pmp("inorm", [0, 1, 2])
 @pmp("dtype", dtypes)
