@@ -926,7 +926,25 @@ template<typename T> DUCC0_NOINLINE bool short_axes(const cfmav<Cmplx<T>> &in,
     size_t len = in.shape(ax);
     if ((ax<in.ndim()-axes.size()) || !dispatch(len, [](auto){})) return false;
     volume *= len;
-    if (volume>tile_points) return false;
+    if (volume>tile_points)
+      {
+      // A large binary tensor still has only two contiguous spans per
+      // butterfly group. Avoid packing the strided lines into a plan.
+      if ((nthreads!=1) || !in.contiguous() || !out.contiguous())
+        return false;
+      for (auto a: axes)
+        if ((a<in.ndim()-axes.size()) || (in.shape(a)!=2)) return false;
+      const auto *src = in.data();
+      auto *dst = out.data();
+      for (auto a: axes)
+        {
+        // The two-point transform is identical in both directions.
+        short_axis<2,true>(src, dst, in.size(), size_t(in.stride(a)), fct);
+        src = dst;
+        fct = T(1);
+        }
+      return true;
+      }
     }
   if (!in.contiguous() || !out.contiguous()) return false;
   size_t count = in.size()/volume;

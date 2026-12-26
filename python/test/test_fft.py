@@ -191,6 +191,28 @@ def test_c2c_short_axes(shp, axes, dtype, inorm):
         _assert_close(y, ref, 8*tol[dtype])
 
 
+@pmp("dtype", dtypes)
+@pmp("inorm", [0, 1, 2])
+def test_c2c_large_binary_axes(dtype, inorm):
+    # The binary suffix exceeds 16 KiB in each precision.
+    rng = np.random.default_rng(68)
+    shape = (3,) + (2,)*12
+    axes = tuple(range(2, 13, 2)) + tuple(range(1, 13, 2))
+    x = (rng.normal(size=shape) + 1j*rng.normal(size=shape)).astype(ctype[dtype])
+    for forward in (True, False):
+        func = np.fft.fftn if forward else np.fft.ifftn
+        norm = ("backward", "ortho", "forward")[inorm if forward else 2-inorm]
+        ref = func(x.astype(np.complex128), axes=axes, norm=norm)
+        for inplace in (True, False):
+            src = x.copy()
+            out = src if inplace else np.empty_like(src)
+            fft.c2c(src, axes=axes, forward=forward, inorm=inorm,
+                    out=out, nthreads=1)
+            if not inplace:
+                np.testing.assert_array_equal(src, x)
+            _assert_close(out, ref, max(8*tol[dtype], 1e-14))
+
+
 @pmp("len", len1D)
 @pmp("inorm", [0, 1, 2])
 @pmp("dtype", dtypes)
