@@ -32,9 +32,9 @@ Complex, single contiguous 1-D transforms (plan with vectorize=true):
   15 105 143 1287 2187 3125 15015
                            odd: planar multipass (codelet passes on re/im planes)
   51 323 327               planar multipass with the generic odd radix 17..109
-  339 (3*113)              multipass with a Rader pass inside (not planar)
-  381 (3*127)              multipass with a Bluestein pass inside (last pass, ido=1)
-  12769 (113^2) 15481 (113*137) 16637 (127*131)
+  339 (3*113) 381 (3*127)  multipass with a Rader pass inside (not planar)
+  411 (3*137)              multipass with a Bluestein pass inside (last pass, ido=1)
+  12769 (113^2) 15481 (113*137) 16637 (127*131) 19043 (137*139)
                            Rader / Bluestein passes with ido > 1 (not the last factor)
   17 29 37 41 53 61 73 89 97 101 109 113 1009 7681 65537
                            Rader: whole prime, (p-1)%4==0 and 13-smooth
@@ -46,7 +46,7 @@ Complex, single contiguous 1-D transforms (plan with vectorize=true):
                            resp. 256 (f32) on, half / quarter width below
   18 20 30 36 50 72 500 4374 6250
                            SoA plan at half / quarter width (N%vl != 0)
-  34 (2*17) 76 (4*19) 184 (8*23) 1808 (16*113) 2032 (16*127)
+  34 (2*17) 76 (4*19) 184 (8*23) 1808 (16*113) 2032 (16*127) 2192 (16*137)
                            SoA plan whose inner length M is a Rader/Bluestein prime
   144 2592 (2^5*3^4)       SoA plan with radix-9 passes next to power-of-two
                            ones (factorize takes 9 also for even lengths)
@@ -208,13 +208,13 @@ def crand(shape, dtype, seed):
 
 len_c1d = ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
            + [15, 105, 143, 1287, 2187, 3125, 15015]
-           + [51, 323, 327, 339, 381, 12769, 15481, 16637]
+           + [51, 323, 327, 339, 381, 411, 12769, 15481, 16637, 19043]
            + [17, 29, 37, 41, 53, 61, 73, 89, 97, 101, 109, 113, 1009, 7681, 65537]
            + [19, 23, 31, 43, 47, 127, 137, 1013, 4099]
            + [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 2**17]
            + [48, 96, 768, 6144, 3*2**15, 100, 1000, 10**4, 10**5, 30030]
            + [18, 20, 30, 36, 50, 72, 500, 4374, 6250]
-           + [34, 76, 184, 1808, 2032]
+           + [34, 76, 184, 1808, 2032, 2192]
            + [144, 2592, 2304, 6912])
 
 

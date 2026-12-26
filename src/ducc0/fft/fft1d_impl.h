@@ -800,6 +800,19 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
       : N(n), M(n/vlen), tw(M)
       {
       MR_assert((N==M*vlen) && (M>=vlen), "bad length for cfftp_soa");
+      size_t rfct = roots->size()/N;
+      MR_assert(roots->size()==N*rfct, "mismatch");
+      for (size_t k=0; k<M; ++k)
+        {
+        tw[k].r[0] = Tfs(1); tw[k].i[0] = Tfs(0);
+        for (size_t l=1; l<vlen; ++l)
+          {
+          auto w = (*roots)[(rfct*k)*l];  // l*k < N
+          tw[k].r[l] = w.r; tw[k].i[l] = w.i;
+          }
+        }
+      // exec_ct_ keeps the inner transform in registers and uses only tw.
+      if (with_ct_M([](auto){})) { bufsz=0; return; }
       /* the last pass fused with the final step, if its radix has a kernel and
          the tiles are whole; only while input, buffers and output fit the L2
          (beyond, the tiles' R*vlen output streams were slower).
@@ -827,8 +840,6 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
           passes.push_back(cfftpass<Tfs>::make_pass(l1, M/(factors[i]*l1), factors[i], roots));
       else
         passes.push_back(cfftpass<Tfs>::make_pass(1,1,M,roots));
-      size_t rfct = roots->size()/N;
-      MR_assert(roots->size()==N*rfct, "mismatch");
       if (rfirst)
         {
         const size_t ido = M/rfirst;
@@ -837,12 +848,6 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
           for (size_t i=0; i<ido; ++i)
             tw1[i+ido*j] = (*roots)[rfct*vlen*i*(j+1)];
         }
-      for (size_t k=0; k<M; ++k)
-        for (size_t l=0; l<vlen; ++l)
-          {
-          auto w = (*roots)[(rfct*k)*l];  // l*k < N
-          tw[k].r[l] = w.r; tw[k].i[l] = w.i;
-          }
       // in units of Tcs
       size_t pbuf = 0;
       for (const auto &p: passes) pbuf = max(pbuf, p->bufsize());
@@ -854,7 +859,8 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
       for (const auto &p: passes) subs.push_back(p->describe());
       if (rlast) subs.push_back(to_string(rlast));
       return describe_tree("cfftp_soa<"+to_string(vlen)+">("+to_string(N)+"="+to_string(vlen)+"x"
-        +to_string(M)+(rfirst ? ", first pass reads src" : "")+(rlast ? ", last pass fused" : "")+")", subs);
+        +to_string(M)+(passes.empty() ? ", in registers" : "")
+        +(rfirst ? ", first pass reads src" : "")+(rlast ? ", last pass fused" : "")+")", subs);
       }
     virtual size_t bufsize() const { return bufsz; }
     virtual bool needs_copy() const { return false; }
@@ -1022,8 +1028,9 @@ template <typename Tfs> class cfftprader: public cfftpass_impl<cfftprader<Tfs>,T
     const size_t l1, ido, ip;
     const Tcpass<Tfs> subplan;
     aligned_array<Tcs> wa, cf;  // twiddles; FFT of the convolution kernel, scaled by 1/(ip-1)
-// FIXME: gout is just a reversed gin with exception of index 0. Perhaps something can be optimized here.
-    aligned_array<size_t> gin, gout;  // gin[r]=g^r mod ip, gout[q]=g^-q mod ip
+    // perm[q] = g^(-q) mod ip. Repeat perm[0] at the end so the
+    // same table read backwards gives the input indices g^r.
+    aligned_array<size_t> perm;
     size_t bufsz;
 
     auto WA(size_t x, size_t i) const
@@ -1048,7 +1055,7 @@ template <typename Tfs> class cfftprader: public cfftpass_impl<cfftprader<Tfs>,T
           {
           auto x0 = CC(i,0,k);
           for (size_t r=0; r<n; ++r)
-            akf[r] = CC(i,gin[r],k);
+            akf[r] = CC(i,perm[n-r],k);
           auto res = subplan->exec(akf, akf2, subbuf, fwd, nthreads);
           auto X0 = x0+res[0];  // X[0] = x[0] + sum of the others
           for (size_t m=0; m<n; ++m)
@@ -1058,10 +1065,10 @@ template <typename Tfs> class cfftprader: public cfftpass_impl<cfftprader<Tfs>,T
           out(0) = X0;
           if (i==0)
             for (size_t q=0; q<n; ++q)
-              out(gout[q]) = x0+res[q];
+              out(perm[q]) = x0+res[q];
           else
             for (size_t q=0; q<n; ++q)
-              out(gout[q]) = (x0+res[q]).template special_mul<fwd>(WA(gout[q]-1,i));
+              out(perm[q]) = (x0+res[q]).template special_mul<fwd>(WA(perm[q]-1,i));
           }
       return (l1>1) ? ch : cc;
       }
@@ -1071,7 +1078,7 @@ template <typename Tfs> class cfftprader: public cfftpass_impl<cfftprader<Tfs>,T
       bool vectorize=false, size_t nthreads=1)
       : l1(l1_), ido(ido_), ip(ip_),
         subplan(cfftpass<Tfs>::make_pass(ip-1, vectorize, nthreads)), wa((ip-1)*(ido-1)),
-        cf(ip-1), gin(ip-1), gout(ip-1)
+        cf(ip-1), perm(ip)
       {
       const size_t N=ip*l1*ido, n=ip-1;
       auto rfct = roots->size()/N;
@@ -1080,17 +1087,28 @@ template <typename Tfs> class cfftprader: public cfftpass_impl<cfftprader<Tfs>,T
         for (size_t i=1; i<ido; ++i)
           wa[(j-1)*(ido-1)+i-1] = (*roots)[rfct*j*l1*i];
 
-      size_t g=2;  // primitive root: smallest g whose powers run through all of 1..ip-1
-// MR FIXME: this looks slow! Perhaps there is a more efficient way to achieve this.
-// See, e.g., https://cp-algorithms.com/algebra/primitive-root.html
-      for (;; ++g)
+      // A primitive root first reaches -1 at exponent n/2. If the first
+      // visit to +/-1 is +1 at n/2, g has odd order n/2 and -g is a
+      // primitive root. In either case reuse the powers already computed.
+      for (size_t g=2; ; ++g)
         {
-        size_t x=g, cnt=1;
-        while (x!=1) { x=(x*g)%ip; ++cnt; }
-        if (cnt==n) break;
+        size_t r=0, x=1;
+        do
+          {
+          perm[n-r] = x;
+          ++r;
+          x = (x*g)%ip;
+          }
+        while ((r<n/2) && (x!=1) && (x!=ip-1));
+        if (r<n/2) continue;
+        if (x==1)
+          for (size_t j=1; j<n/2; j+=2)
+            perm[n-j] = ip-perm[n-j];
+        break;
         }
-      for (size_t r=0, rx=0, pos=1; r<n; ++r, rx=n-r, pos=(pos*g)%ip)
-        gin[r] = gout[rx] = pos;
+      for (size_t r=1; r<=n/2; ++r)
+        perm[r] = ip-perm[r+n/2];
+      perm[0] = perm[n];
 
       /* kernel c[m] = exp(-2 pi i g^-m/ip); store its forward FFT divided by n */
       auto rootsp = ((roots->size()%ip)==0) ?
@@ -1098,7 +1116,7 @@ template <typename Tfs> class cfftprader: public cfftpass_impl<cfftprader<Tfs>,T
       size_t rfctp = rootsp->size()/ip;
       aligned_array<Tcs> c(n), c2(n), sbuf(subplan->bufsize());
       for (size_t m=0; m<n; ++m)
-        c[m] = (*rootsp)[gout[m]*rfctp].conj()*(Tfs(1)/Tfs(n));
+        c[m] = (*rootsp)[perm[m]*rfctp].conj()*(Tfs(1)/Tfs(n));
       auto res = subplan->exec(c.data(), c2.data(), sbuf.data(), true);
       for (size_t m=0; m<n; ++m) cf[m] = res[m];
 
@@ -1110,7 +1128,7 @@ template <typename Tfs> class cfftprader: public cfftpass_impl<cfftprader<Tfs>,T
     virtual size_t bufsize() const { return bufsz; }
     virtual bool needs_copy() const { return l1>1; }
     virtual size_t footprint() const
-      { return subplan->footprint() + (wa.size()+cf.size())*sizeof(Tcs) + 2*gin.size()*sizeof(size_t); }
+      { return subplan->footprint() + (wa.size()+cf.size())*sizeof(Tcs) + perm.size()*sizeof(size_t); }
 
     friend cfftpass_impl<cfftprader<Tfs>,Tfs>;
   };
@@ -1401,9 +1419,7 @@ template<typename Tfs> Tcpass<Tfs> cfftpass<Tfs>::make_pass(size_t l1,
     }
 
   if (ip==1) return make_shared<cfftp1<Tfs>>();
-  if (cfftpass<Tfs>::factorize(ip).size()>1)  // several factors: one pass each
-    return make_shared<cfft_multipass<Tfs>>(l1, ido, ip, roots, vectorize);
-  switch(ip)  // a prime or a codelet radix
+  switch(ip)  // handle the codelet radices before allocating the factor list
     {
     case  2: return make_shared<cfftpR< 2,Tfs>>(l1, ido, roots);
     case  3: return make_shared<cfftpR< 3,Tfs>>(l1, ido, roots);
@@ -1415,16 +1431,20 @@ template<typename Tfs> Tcpass<Tfs> cfftpass<Tfs>::make_pass(size_t l1,
     case 11: return make_shared<cfftpR<11,Tfs>>(l1, ido, roots);
     case 13: return make_shared<cfftpR<13,Tfs>>(l1, ido, roots);
     }
+  if (cfftpass<Tfs>::factorize(ip).size()>1)  // several factors: one pass each
+    return make_shared<cfft_multipass<Tfs>>(l1, ido, ip, roots, vectorize);
   /* Primes up to about 100 inside a composite length: the generic O(ip^2)
      pass is fastest (it vectorizes along ido). A prime as the whole
      transform, or a larger prime factor: convolution algorithms, which plan
-     their sub-transforms with make_pass. Rader needs FFTs of length ip-1; it
-     wins when these need only codelet passes and can use SIMD lanes (ip-1
-     divisible by 4), otherwise Bluestein's padded power-of-two-like length
-     is faster. */
+     their sub-transforms with make_pass. Rader uses FFTs of length ip-1.
+     Prefer a multiple of four for SIMD within one transform. For SIMD
+     across lines, also allow other codelet-only lengths if two lines and
+     the usual Bluestein workspace (about 4*ip) fit in L2. Otherwise the
+     smaller buffer can switch line_groups away from faster single lines. */
   if ((ip<110) && (l1*ido>1))
     return make_shared<cfftpR<0,Tfs>>(l1, ido, roots, ip);
-  if (((ip-1)%4==0) && (util1d::prime_factors(ip-1).back()<=13))
+  const bool across = !vectorize && (ip>=110) && (ip<=cache_info().l2/(8*sizeof(Cmplx<Tfs>)));
+  if ((((ip-1)%4==0) || across) && (util1d::prime_factors(ip-1).back()<=13))
     return make_shared<cfftprader<Tfs>>(l1, ido, ip, roots, vectorize, nthreads);
   return make_shared<cfftpblue<Tfs>>(l1, ido, ip, roots, vectorize, nthreads);
   }

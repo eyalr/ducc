@@ -147,6 +147,24 @@ if true_long_double and ducc0.__wrapper__ != "nanobind":
     dtypes += [np.longdouble]
 
 
+@pmp("n", [17, 64, 96, 127, 128, 199, 211, 257, 911, 1031, 3*127])
+@pmp("dtype", [np.float32, np.float64])
+def test_c2c_impulse_permutation(n, dtype):
+    # Compare individual bins, since a round trip can hide a permutation.
+    # Vary the impulse across rows and include a partial SIMD group.
+    x = np.zeros((17, n), dtype=ctype[dtype])
+    pos = np.arange(len(x))*(n-1)//(len(x)-1)
+    x[np.arange(len(x)), pos] = 1
+    phase = (pos[:, None]*np.arange(n)) % n
+    ref = np.exp(-2j*np.pi*phase/n)
+    for forward in (True, False):
+        y = x.copy()
+        fft.c2c(y, axes=(1,), forward=forward, out=y)
+        expected = ref if forward else ref.conj()
+        _assert_close(y, expected, 8*tol[dtype])
+        _assert_close(fft.c2c(x[-1], forward=forward), expected[-1], 8*tol[dtype])
+
+
 @pmp("len", len1D)
 @pmp("inorm", [0, 1, 2])
 @pmp("dtype", dtypes)
