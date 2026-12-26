@@ -870,6 +870,18 @@ template<typename T> void c2c_fourstep(const cfmav<Cmplx<T>> &in,
 /* Short trailing axes of a C-contiguous complex array. Process whole
    transforms in tiles, so the intermediate results stay in cache. Each
    axis is a single codelet and needs no plan or scratch buffer. */
+template<bool fwd, typename T> DUCC0_NOINLINE void short_radix3(
+  Cmplx<T> *data, size_t n, size_t step)
+  {
+  for (size_t i=0; i<n; i+=3*step)
+    for (size_t k=i; k<i+step; ++k)
+      {
+      array<Cmplx<T>,3> x{data[k], data[k+step], data[k+2*step]};
+      dft<3,fwd,T>(x);
+      for (size_t j=0; j<3; ++j) data[k+j*step] = x[j];
+      }
+  }
+
 template<size_t R, bool fwd, typename T> DUCC0_NOINLINE void short_axis(
   const Cmplx<T> *src, Cmplx<T> *dst, size_t n, size_t stride, T fct)
   {
@@ -885,8 +897,16 @@ template<size_t R, bool fwd, typename T> DUCC0_NOINLINE void short_axis(
   if (stride==1)
     for (size_t i=0; i<n; i+=R) line(i, 1);
   else
+    {
+    // In later passes the three adjacent spans share one array and
+    // need no scaling. Give the vectorizer a single pointer when the
+    // spans are long enough to amortize the extra dispatch.
+    if constexpr ((R==3) && !is_same_v<T,long double>)
+      if ((stride>=8) && (src==dst) && (fct==T(1)))
+        return short_radix3<fwd>(dst, n, stride);
     for (size_t i=0; i<n; i+=R*stride)
       for (size_t j=0; j<stride; ++j) line(i+j, stride);
+    }
   }
 
 template<typename T> DUCC0_NOINLINE bool short_axes(const cfmav<Cmplx<T>> &in,
