@@ -1352,6 +1352,9 @@ size_t fourstep_split(size_t n)
   return 0;
   }
 
+bool prefer_rader(size_t ip)
+  { return ((ip-1)%4==0) && (util1d::prime_factors(ip-1).back()<=13); }
+
 } // unnamed namespace
 
 #if DUCC0_GCC142_ICE
@@ -1424,7 +1427,7 @@ template<typename Tfs> Tcpass<Tfs> cfftpass<Tfs>::make_pass(size_t l1,
      is faster. */
   if ((ip<110) && (l1*ido>1))
     return make_shared<cfftpR<0,Tfs>>(l1, ido, roots, ip);
-  if (((ip-1)%4==0) && (util1d::prime_factors(ip-1).back()<=13))
+  if (prefer_rader(ip))
     return make_shared<cfftprader<Tfs>>(l1, ido, ip, roots, vectorize, nthreads);
   return make_shared<cfftpblue<Tfs>>(l1, ido, ip, roots, vectorize, nthreads);
   }
@@ -1692,6 +1695,105 @@ template <size_t R0, typename Tfs> class rfftpR: public rfftpass_impl<rfftpR<R0,
     virtual string describe() const { return R0 ? to_string(R0) : "dft"+to_string(ip); }
 
     friend rfftpass_impl<rfftpR<R0,Tfs>,Tfs>;
+  };
+
+// With K=N/2+1, the real transform only needs the N-by-K part of the
+// Fourier matrix. Its chirp convolution has N+K-1 distinct lags.
+template<typename Tfs> class rfftpblue_short: public rfftpass_impl<rfftpblue_short<Tfs>,Tfs>
+  {
+  private:
+    using Tcs = Cmplx<Tfs>;
+    const size_t n, k, m;
+    const Tcpass<Tfs> plan;
+    aligned_array<Tcs> chirp, kernel;
+
+    template<bool fwd, typename Tfd> Tfd *exec_
+      (Tfd * DUCC0_RESTRICT cc, Tfd * /*ch*/, Tfd * DUCC0_RESTRICT buf,
+       size_t nthreads) const
+      {
+      using Tcd = Cmplx<Tfd>;
+      auto a = reinterpret_cast<Tcd *>(buf);
+      auto copy = plan->needs_copy() ? a+m : a;
+      auto work = copy+m;
+      if constexpr (fwd)
+        {
+        for (size_t j=0; j<k; ++j)
+          a[j] = {cc[j]*chirp[j].r, -cc[j]*chirp[j].i};
+        // For odd n, exp(i*pi*(n-j)^2/n) = -exp(i*pi*j^2/n).
+        for (size_t j=k; j<n; ++j)
+          a[j] = {-cc[j]*chirp[n-j].r, cc[j]*chirp[n-j].i};
+        for (size_t j=n; j<m; ++j) a[j].Set(Tfd(0), Tfd(0));
+        }
+      else
+        {
+        // Treat DC separately, then double the real part of the positive
+        // frequencies to account for the omitted negative frequencies.
+        a[0].Set(Tfd(0), Tfd(0));
+        for (size_t j=1; j<k; ++j)
+          a[j] = Tcd(cc[2*j-1],cc[2*j])*chirp[j];
+        for (size_t j=k; j<m; ++j) a[j].Set(Tfd(0), Tfd(0));
+        }
+      auto res = plan->exec(a, copy, work, true, nthreads);
+      // The adjoint chirp kernel is the conjugate of the reversed kernel,
+      // so in Fourier space its coefficients are simply conjugated.
+      for (size_t j=0; j<m; ++j)
+        res[j] = res[j].template special_mul<!fwd>(kernel[j]);
+      res = plan->exec(res, res==a ? copy : a, work, false, nthreads);
+      if constexpr (fwd)
+        {
+        cc[0] = res[0].r;
+        for (size_t j=1; j<k; ++j)
+          {
+          auto val = res[j].template special_mul<true>(chirp[j]);
+          cc[2*j-1] = val.r;
+          cc[2*j] = val.i;
+          }
+        }
+      else
+        {
+        const Tfd dc = cc[0];
+        for (size_t j=0; j<k; ++j)
+          cc[j] = dc + Tfs(2)*(res[j].r*chirp[j].r-res[j].i*chirp[j].i);
+        for (size_t j=k; j<n; ++j)
+          cc[j] = dc - Tfs(2)*(res[j].r*chirp[n-j].r-res[j].i*chirp[n-j].i);
+        }
+      return cc;
+      }
+
+  public:
+    rfftpblue_short(size_t n_, bool vectorize, size_t nthreads)
+      : n(n_), k(n/2+1),
+        m(vectorize ? util1d::good_size_cmplx(n+k-1,16) : util1d::good_size_cmplx(n+k-1)),
+        plan(cfftpass<Tfs>::make_pass(m, vectorize, nthreads)), chirp(k), kernel(m)
+      {
+      UnityRoots<Tfs,Tcs> roots(2*n);
+      size_t square=0;
+      chirp[0].Set(1,0);
+      for (size_t j=1; j<k; ++j)
+        {
+        square+=2*j-1;
+        if (square>=2*n) square-=2*n;
+        chirp[j]=roots[square];
+        }
+      const Tfs scale=Tfs(1)/Tfs(m);
+      aligned_array<Tcs> copy(m*plan->needs_copy()), work(plan->bufsize());
+      for (size_t j=0; j<k; ++j) kernel[j]=chirp[j]*scale;
+      for (size_t j=k; j<=m-n; ++j) kernel[j].Set(0,0);
+      for (size_t j=1; j<k; ++j) kernel[m-j]=chirp[j]*scale;
+      for (size_t j=k; j<n; ++j) kernel[m-j]=chirp[n-j]*(-scale);
+      auto res=plan->exec(kernel.data(), plan->needs_copy() ? copy.data() : kernel.data(),
+        work.data(), true);
+      if (res!=kernel.data()) copy_n(res, m, kernel.data());
+      }
+
+    virtual string describe() const
+      { return describe_passes("rfftpblue_short("+to_string(n)+" via "+to_string(m)+")", vector{plan}); }
+    virtual size_t bufsize() const { return 2*(m*(1+plan->needs_copy())+plan->bufsize()); }
+    virtual bool needs_copy() const { return false; }
+    virtual size_t footprint() const
+      { return plan->footprint()+(chirp.size()+kernel.size())*sizeof(Tcs); }
+
+    friend rfftpass_impl<rfftpblue_short<Tfs>,Tfs>;
   };
 
 template <typename Tfs> class rfftpblue: public rfftpass_impl<rfftpblue<Tfs>,Tfs>
@@ -2168,6 +2270,8 @@ template<typename Tfs> Trpass<Tfs> rfftpass<Tfs>::make_pass(size_t l1,
   // other primes: the generic pass, from 135 on Bluestein (via a complex plan)
   if (ip<135)
     return make_shared<rfftpR<0,Tfs>>(l1, ido, roots, ip);
+  if ((l1==1) && (ido==1) && (ip&1) && !prefer_rader(ip))
+    return make_shared<rfftpblue_short<Tfs>>(ip, vectorize, nthreads);
   return make_shared<rfftpblue<Tfs>>(l1, ido, ip, roots, vectorize, nthreads);
   }
 

@@ -524,3 +524,35 @@ def test_real_fft_batched_repacking(dtype, ctype, length, inplace):
             assert_allclose(real, expected, rtol=rtol, atol=inverse_atol)
             assert np.all(storage[[0, -1], :] == guard)
             assert np.all(storage[:, [0, -1]] == guard)
+
+
+@pmp("dtype", [np.float32, np.float64])
+@pmp("length", [509, 521, 1531, 4093])
+def test_odd_prime_real_fft(dtype, length):
+    rng = np.random.default_rng(509)
+    samples = rng.standard_normal((3, length)).astype(dtype)
+    reference_input = samples.astype(np.float64)
+    spectrum = np.empty((samples.shape[0], length//2+1), dtype=ctype[dtype])
+    restored = np.empty_like(samples)
+    samples.flags.writeable = False
+    for inorm, norm in enumerate(("backward", "ortho", "forward")):
+        for forward in (True, False):
+            expected = np.fft.rfft(reference_input, norm=norm)
+            if not forward:
+                expected = expected.conj()
+            assert fft.r2c(samples, axes=(-1,), inorm=inorm, forward=forward,
+                           out=spectrum) is spectrum
+            _assert_close(spectrum, expected, 10*tol[dtype])
+            np.testing.assert_array_equal(spectrum[:, 0].imag, 0)
+            # The final bin of an odd transform is complex. Only imaginary DC is ignored.
+            spectrum[:, 0].imag = 3
+            spectrum[:, -1].imag = 5
+            reference = spectrum.astype(np.complex128)
+            if forward:
+                reference = reference.conj()
+            expected = np.fft.irfft(reference, n=length,
+                                    norm=("forward", "ortho", "backward")[inorm])
+            assert fft.c2r(spectrum, axes=(-1,), lastsize=length, inorm=inorm,
+                           forward=forward, out=restored) is restored
+            _assert_close(restored, expected, 10*tol[dtype])
+    np.testing.assert_array_equal(samples, reference_input)
