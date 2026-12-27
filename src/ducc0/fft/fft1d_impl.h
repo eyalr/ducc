@@ -655,6 +655,22 @@ template <size_t R0, typename Tfs> class cfftpR: public cfftpass_impl<cfftpR<R0,
       else fwd ? exec_planar_<true,false,false>(in,out) : exec_planar_<false,false,false>(in,out);
       }
 
+    // The first SoA pass reads interleaved input directly into SIMD butterflies.
+    template<bool fwd, typename V> DUCC0_NOINLINE void first_soa(const Tcs *src, Cmplx<V> *out) const
+      {
+      constexpr size_t vlen = V::size();
+      for (size_t i=0; i<ido; ++i)
+        {
+        array<Cmplx<V>,R0> x;
+        static_for<R0>([&](auto j) DUCC0_LAMBDA_INLINE{ x[j] = vload<V>(src+vlen*(i+ido*j)); });
+        dftR<fwd>(x);
+        out[i] = x[0];
+        const Tfs *wp = w.data()+wi(i,0);
+        static_for<R0-1>([&](auto j) DUCC0_LAMBDA_INLINE
+          { out[i+ido*(j+1)] = x[j+1].template special_mul<fwd>(Tcs(wp[2*vl*j], wp[2*vl*j+vl])); });
+        }
+      }
+
     friend cfftpass_impl<cfftpR<R0,Tfs>,Tfs>;
   };
 
@@ -672,7 +688,6 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
     vector<Tcpass<Tfs>> passes;  // the M-point plan, split into its passes if one is fused
     size_t rlast=0;     // radix of the last pass, which runs fused with the final step
     size_t rfirst=0;    // radix of the first pass, which reads src (if src!=dst)
-    aligned_array<Tcs> tw1;  // twiddles of that pass: tw1[i+ido*j] = w_M^(i*(j+1))
     aligned_array<Tcv> tw;  // lane l of tw[k] holds w_N^(l*k)
     size_t bufsz;
 
@@ -742,21 +757,6 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
         for (size_t j=0; j<R; ++j) block<fwd>(tile.data()+j*vlen, k0+Q*j, dst, fct);
         }
       }
-    /* the first inner pass (radix R, l1==1) reading the interleaved input
-       directly: no separate deinterleaving sweep */
-    template<size_t R, bool fwd> DUCC0_NOINLINE void first_(const Tcs *src, Tcv *out) const
-      {
-      const size_t ido = M/R;
-      for (size_t i=0; i<ido; ++i)
-        {
-        array<Tcv,R> x;
-        static_for<R>([&](auto j) DUCC0_LAMBDA_INLINE{ x[j] = vload<Tfv>(src+vlen*(i+ido*j)); });
-        dft<R,fwd,Tfs>(x);
-        out[i] = x[0];
-        static_for<R-1>([&](auto j) DUCC0_LAMBDA_INLINE
-          { out[i+ido*(j+1)] = x[j+1].template special_mul<fwd>(tw1[i+ido*j]); });
-        }
-      }
     template<bool fwd> void exec_(const Tcs *src, Tcs *dst, Tcs *sbuf, Tfs fct, size_t nthreads) const
       {
       auto xbuf = reinterpret_cast<uintptr_t>(sbuf);
@@ -770,7 +770,12 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
       size_t n0=0;
       if (rfirst && (src!=dst))
         {
-        with_value<2,4,8>(rfirst, [&](auto r) DUCC0_LAMBDA_INLINE { first_<r,fwd>(src, p1); });
+        with_value<2,3,4,5,8>(rfirst, [&](auto r) DUCC0_LAMBDA_INLINE
+          {
+          // The first pass is a fixed-radix codelet selected by make_pass.
+          auto first = static_cast<const cfftpR<r,Tfs> *>(passes.front().get());
+          first->template first_soa<fwd>(src, p1);
+          });
         n0 = 1;
         }
       else  // a separate sweep: for rows from main memory (src==dst on the N-D path)
@@ -807,8 +812,8 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
          bound) were slightly slower: these streams lower the L1 prefetcher's
          coverage of the next row's read. Fewer threads, larger tiles, software
          prefetch and buffered output did not help.
-         Under the same L2 rule, the first pass (radix 2, 4 or 8) of a single
-         transform (src!=dst) reads src itself (first_). */
+         Under the same L2 rule, the first pass of an out-of-place transform
+         can read the interleaved input directly. */
       auto factors = cfftpass<Tfs>::factorize(M);
       bool l2 = 4*N*sizeof(Tcs)<=cache_info().l2;
       /* factorize sorts a radix 9 after an 8: move a radix 8 or 4 last instead,
@@ -821,7 +826,7 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
             { rotate(it, it+1, factors.end()); break; }
       size_t r = factors.back(), r0 = factors[0];
       if (l2 && ((r==4) || (r==8)) && ((M/r)%vlen==0)) rlast = r;
-      if (l2 && (factors.size()>1) && ((r0==2) || (r0==4) || (r0==8))) rfirst = r0;
+      if (l2 && (factors.size()>1) && with_value<2,3,4,5,8>(r0, [](auto){})) rfirst = r0;
       if (rlast || rfirst)
         for (size_t i=0, l1=1; i+(rlast>0)<factors.size(); l1*=factors[i++])
           passes.push_back(cfftpass<Tfs>::make_pass(l1, M/(factors[i]*l1), factors[i], roots));
@@ -829,14 +834,6 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
         passes.push_back(cfftpass<Tfs>::make_pass(1,1,M,roots));
       size_t rfct = roots->size()/N;
       MR_assert(roots->size()==N*rfct, "mismatch");
-      if (rfirst)
-        {
-        const size_t ido = M/rfirst;
-        tw1.realloc((rfirst-1)*ido);
-        for (size_t j=0; j+1<rfirst; ++j)
-          for (size_t i=0; i<ido; ++i)
-            tw1[i+ido*j] = (*roots)[rfct*vlen*i*(j+1)];
-        }
       for (size_t k=0; k<M; ++k)
         for (size_t l=0; l<vlen; ++l)
           {
@@ -860,7 +857,7 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
     virtual bool needs_copy() const { return false; }
     virtual size_t footprint() const
       {
-      size_t res = tw.size()*sizeof(Tcv) + tw1.size()*sizeof(Tcs);
+      size_t res = tw.size()*sizeof(Tcv);
       for (const auto &p: passes) res += p->footprint();
       return res;
       }

@@ -54,6 +54,8 @@ Complex, single contiguous 1-D transforms (plan with vectorize=true):
                            ones (factorize takes 9 also for even lengths)
   2304 6912 (2^8*3^3)      SoA plan in L2 that moves a radix 8 or 4 behind the 9
                            to fuse it with the final step
+  200 400 480 800 960      SoA plans that can fuse the first pass at radix 3 or 5,
+                           depending on SIMD width
 Four-step plan cfftp_fourstep (make_pass, vectorize, split N=n1*n2 with
 16<=n1<=n2; steps via general_axis): on one thread for N>=131072 with
 N%16 != 0; on 2 threads for data of more than 2*L2, on 3 and more once the
@@ -86,6 +88,7 @@ Real (rfftpass make_pass; 1-D: vectorize=true, N-D lines: false):
   1..13, 6, 10, 12         rfftpR codelets 2,3,4,5,7,9,11,13 and multipass
   32 64 100 128 1024 4096 12288 4374 65536 100000 2^20
                            rfftp_complexify (even, N >= 4*vl)
+  400 800 960 1600 1920    rfftp_complexify with a mixed-radix SoA subplan
   17 19 23 31 127 51       generic real radix (prime < 135), alone and inside
   137 139 411 1009         rfftpblue (prime factor >= 135)
   323 19043 (137*139)      generic radix / rfftpblue with ido > 1
@@ -220,7 +223,7 @@ len_c1d = ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
            + [48, 96, 768, 6144, 3*2**15, 100, 1000, 10**4, 10**5, 30030]
            + [18, 20, 30, 36, 50, 72, 500, 4374, 6250]
            + [34, 76, 184, 1808, 2032]
-           + [144, 2592, 2304, 6912])
+           + [144, 2592, 2304, 6912, 200, 400, 480, 800, 960])
 
 
 @pmp("n", len_c1d)
@@ -296,6 +299,7 @@ def test_c2c_nd(shape, axes, dtype):
 
 len_r1d = ([1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13]
            + [32, 64, 100, 128, 1024, 4096, 12288, 4374, 65536, 100000, 2**20]
+           + [400, 800, 960, 1600, 1920]
            + [17, 19, 23, 31, 127, 51]
            + [137, 139, 411, 1009, 323, 19043, 151*157, 8*151]
            + [15, 105, 3125, 15015])
