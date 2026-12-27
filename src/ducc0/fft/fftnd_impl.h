@@ -1006,6 +1006,9 @@ template<typename T0> struct ExecC2CTw
     }
   };
 
+template<typename In, typename Out> bool dense_arrays_disjoint(
+  const cfmav<In> &in, const vfmav<Out> &out);
+
 template<typename T> void c2c_fourstep(const cfmav<Cmplx<T>> &in,
   const vfmav<Cmplx<T>> &out, size_t axis, size_t n1, bool forward, T fct,
   size_t nthreads, bool transform_rows)
@@ -1019,14 +1022,27 @@ template<typename T> void c2c_fourstep(const cfmav<Cmplx<T>> &in,
   auto stri(in.stride()), stro(out.stride());
   stri[axis] = si*ptrdiff_t(n2);
   stro[axis] = so*ptrdiff_t(n2);
-  vector<Cmplx<T>> tw(n1);
-  for (size_t j2=0; j2<n2; ++j2)
+  auto step1 = [&](size_t lo, size_t hi, size_t nth)
     {
-    for (size_t k1=0; k1<n1; ++k1) tw[k1] = roots[k1*j2];
-    cfmav<Cmplx<T>> sub_in(in.data()+ptrdiff_t(j2)*si, shp1, stri);
-    vfmav<Cmplx<T>> sub_out(out.data()+ptrdiff_t(j2)*so, shp1, stro);
-    general_nd<pocketfft_c<T>>(sub_in, sub_out, {axis}, fct, nthreads, ExecC2CTw<T>{forward, tw});
+    vector<Cmplx<T>> tw(n1);
+    for (size_t j2=lo; j2<hi; ++j2)
+      {
+      for (size_t k1=0; k1<n1; ++k1) tw[k1] = roots[k1*j2];
+      cfmav<Cmplx<T>> sub_in(in.data()+ptrdiff_t(j2)*si, shp1, stri);
+      vfmav<Cmplx<T>> sub_out(out.data()+ptrdiff_t(j2)*so, shp1, stro);
+      general_nd<pocketfft_c<T>>(sub_in, sub_out, {axis}, fct, nth, ExecC2CTw<T>{forward, tw});
+      }
+    };
+  if (transform_rows && (in.data()==out.data() || dense_arrays_disjoint(in, out)))
+    {
+    // In this layout each residue selects a disjoint set of full rows.
+    // Schedule residues together and apply their twiddles in FFT scratch.
+    const size_t nth = min(n2, util::thread_count(nthreads, in, axis,
+      fft1d_max_simdlen<T>, sizeof(Cmplx<T>)));
+    execParallel(n2, nth, [&](size_t lo, size_t hi) { step1(lo, hi, 1); });
     }
+  else
+    step1(0, n2, nthreads);
   // step 2: the axis split into (n1, n2), transforms along the second part
   shape_t shp2;
   auto str2 = out.stride();
@@ -1677,6 +1693,84 @@ template<typename T> size_t c2r_plane_workers(const cfmav<complex<T>> &in,
   return (capped>=nworkers-nworkers/2) ? capped : 0;
   }
 
+template<typename T> size_t c2r_stripe_width(const cfmav<complex<T>> &in,
+  const vfmav<T> &out, const shape_t &axes, size_t nthreads)
+  {
+  if (axes.size()!=in.ndim() || axes.back()+1!=in.ndim()) return 0;
+  const size_t bins=in.shape(axes.back());
+  const size_t rows=in.size()/bins;
+  const size_t l2_elems=cache_info().l2/sizeof(complex<T>);
+  if (in.size()/2<=l2_elems || !dense_arrays_disjoint(in, out)) return 0;
+  // Each slab has all the samples needed by the complex transforms. Keep
+  // enough adjacent bins for the strided kernels and fit the slab in cache.
+  const size_t budget=min({l2_elems, size_t(1024*1024)/sizeof(complex<T>), in.size()/4});
+  const size_t width=(budget/rows)/16*16;
+  if (width<32) return 0;
+  if (bins/width/4<util::nthreads_1d(nthreads)) return 0;
+  return width;
+  }
+
+template<typename T> DUCC0_NOINLINE void c2r_stripes(const cfmav<complex<T>> &in,
+  const vfmav<T> &out, const shape_t &axes, size_t width, bool forward, T fct,
+  size_t nthreads)
+  {
+  using C=Cmplx<T>;
+  const size_t axis=axes.back(), bins=in.shape(axis), len=out.shape(axis);
+  // Fold a short tail into the preceding tile and keep every other tile a
+  // multiple of the SIMD widths.
+  const size_t nslabs=bins/width+(bins%width>=16);
+  const size_t last_width=bins-(nslabs-1)*width;
+  size_t nworkers=1;
+  for (size_t ax : axes)
+    nworkers=max(nworkers, util::thread_count(nthreads, in, ax, fft1d_max_simdlen<T>, sizeof(C)));
+  nworkers=max<size_t>(1, min(nworkers,nslabs/2));
+  const auto *src=reinterpret_cast<const C *>(in.data());
+  const shape_t complex_axes(axes.begin(), axes.end()-1);
+  const T fi=forward ? -fct : fct;
+  if (util::trace())
+    util::trace_line("c2r: reuse complex slabs of up to "+to_string(max(width,last_width))
+      +" frequency bins (workers: "+to_string(nworkers)+")");
+  auto work = [&](size_t lo, size_t hi)
+    {
+    auto shape=in.shape();
+    shape[axis]=(hi==nslabs) ? max(width,last_width) : width;
+    auto tmp=vfmav<C>::build_noncritical(shape, UNINITIALIZED);
+    // Give each worker consecutive frequency ranges to limit shared cache
+    // lines to the boundaries between worker ranges.
+    for (size_t stripe=lo; stripe<hi; ++stripe)
+      {
+      const size_t first=stripe*width, count=(stripe+1==nslabs) ? last_width : width;
+      const size_t last=first+count;
+      shape[axis]=count;
+      const cfmav<C> input(src+first, shape, in.stride());
+      const vfmav<C> slab(tmp, shape, tmp.stride());
+      general_nd_axes<pocketfft_c<T>>(input, slab, complex_axes, T(1), 1, ExecC2C{forward});
+
+      // FFTPACK stores DC and Nyquist as single reals and the ordinary bins
+      // as consecutive real and imaginary values.
+      const size_t middle_begin=max<size_t>(first,1), middle_end=min(last, bins-(!(len&1)));
+      multi_iter<1> rows(slab, out, axis, 1, 0);
+      while (rows.remaining())
+        {
+        rows.advance(1);
+        const auto *data=slab.data()+rows.iofs(0);
+        auto *packed=out.data()+rows.oofs(0);
+        if (!first) packed[0]=data[0].r*fct;
+        for (size_t k=middle_begin; k<middle_end; ++k)
+          {
+          const auto value=data[k-first];
+          packed[2*k-1]=value.r*fct;
+          packed[2*k]=value.i*fi;
+          }
+        if (last==bins && !(len&1)) packed[len-1]=data[count-1].r*fct;
+        }
+      }
+    };
+  if (nworkers==1) work(0,nslabs);
+  else execParallel(nslabs, nworkers, std::ref(work));
+  general_nd<pocketfft_r<T>>(out, out, {axis}, T(1), nthreads, ExecR2R{false,false});
+  }
+
 template<typename T> DUCC0_NOINLINE void filter_axis_batched(const cfmav<T> &in,
   const vfmav<T> &out, size_t axis, const Cmplx<T> *response, T fct, size_t nthreads)
   {
@@ -1864,6 +1958,8 @@ template<typename T> DUCC0_NOINLINE void c2r(const cfmav<complex<T>> &in,
     return c2r_planes(in, out, forward, fct);
   if (auto nworkers=c2r_plane_workers(in, out, axes, nthreads))
     return c2r_blocks(in, out, axes, forward, fct, nworkers);
+  if (auto width=c2r_stripe_width(in, out, axes, nthreads))
+    return c2r_stripes(in, out, axes, width, forward, fct, nthreads);
   auto atmp(vfmav<complex<T>>::build_noncritical(in.shape(), PAGE_IN(nthreads)));
   auto newaxes = shape_t{axes.begin(), --axes.end()};
   c2c(in, atmp, newaxes, forward, T(1), nthreads);

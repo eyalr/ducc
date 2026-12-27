@@ -746,6 +746,34 @@ def test_c2r_dense_planes(dtype, shape, rank, nthreads):
     np.testing.assert_array_equal(spectrum, original)
 
 
+@pmp("dtype,shape,axes,forward,inorm,nthreads", (
+    (np.float32, (128, 8190), (0, 1), True, 0, 1),
+    (np.float64, (256, 4096), (0, 1), False, 2, 2),
+    (np.float64, (7, 65, 3071), (1, 0, 2), True, 1, 4),
+    (np.float32, (3, 5, 66, 4095), (2, 0, 1, 3), False, 0, 0),
+    (np.float32, (5, 512, 1025), (1, 0, 2), True, 2, 2),
+))
+def test_c2r_dense_volume(dtype, shape, axes, forward, inorm, nthreads):
+    rng = np.random.default_rng(7229)
+    length = shape[-1]
+    spectrum = np.empty((*shape[:-1], length // 2 + 1), dtype=ctype[dtype])
+    spectrum.real = rng.standard_normal(spectrum.shape)
+    spectrum.imag = rng.standard_normal(spectrum.shape)
+    spectrum.flags.writeable = False
+    reference = spectrum.astype(np.complex128)
+    expected = np.fft.irfftn(reference.conj() if forward else reference,
+                             s=tuple(shape[axis] for axis in axes), axes=axes,
+                             norm=("forward", "ortho", "backward")[inorm])
+    storage = np.full((shape[0] + 2, *shape[1:]), 19, dtype=dtype)
+    out = storage[1:-1]
+
+    assert fft.c2r(spectrum, axes=axes, lastsize=length, forward=forward,
+                   inorm=inorm, out=out, nthreads=nthreads) is out
+    _assert_close(out, expected, 10 * tol[dtype])
+    np.testing.assert_array_equal(storage[[0, -1]], 19)
+    np.testing.assert_array_equal(spectrum, reference)
+
+
 @pmp("dtype", [np.float32, np.float64])
 @pmp("length", [509, 521, 1531, 4093])
 def test_odd_prime_real_fft(dtype, length):
