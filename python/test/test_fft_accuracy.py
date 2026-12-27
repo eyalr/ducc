@@ -89,7 +89,8 @@ Real (rfftpass make_pass; 1-D: vectorize=true, N-D lines: false):
   17 19 23 31 127 51       generic real radix (prime < 135), alone and inside
   137 139 411 1009         rfftpblue (prime factor >= 135)
   323 19043 (137*139)      generic radix / rfftpblue with ido > 1
-  151*157                  rfftpblue with ido > 1 and convolution length 300
+  151*157                  rfftpblue with ido > 1, keeping convolution length 308
+  271*277                  rfftpblue with ido > 1 and convolution length 540
   8*151                    rfftp_complexify with a Bluestein subplan
   15 105 3125 15015        real multipass
   2^20 78732 118098, nthreads 4
@@ -334,6 +335,22 @@ def test_r2c_c2r_1d(n, dtype):
     outr = np.zeros(2*n, dtype=dtype)[::2]
     fft.c2r(c, lastsize=n, forward=False, out=outr)
     check(outr, refr, dtype, n, f"c2r strided {n}")
+
+
+@pmp("dtype", dtypes)
+def test_r2c_c2r_shortened_bluestein(dtype):
+    n = 271*277
+    x = np.zeros(n, dtype=dtype)
+    x[0], x[-1] = 0.5, 0.75
+    bins = np.arange(n//2+1, dtype=np.int64)
+    reference = LD(0.5) + LD(0.75)*_cis(bins*(n-1), n)
+    for forward in (True, False):
+        spectrum = reference if forward else np.conj(reference)
+        check(fft.r2c(x, forward=forward), spectrum, dtype, n,
+              f"shortened Bluestein r2c {n}")
+        result = fft.c2r(spectrum.astype(ctype[dtype]), lastsize=n,
+                         forward=not forward, inorm=2)
+        check(result, x, dtype, n, f"shortened Bluestein c2r {n}")
 
 
 @pmp("dtype", dtypes)

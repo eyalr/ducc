@@ -883,7 +883,7 @@ template <typename Tfs> class cfftpblue: public cfftpass_impl<cfftpblue<Tfs>,Tfs
     size_t bufsz;
     bool need_cpy;
 
-    static size_t convolution_size(size_t ip, bool vectorize)
+    static size_t convolution_size(size_t ip, bool vectorize, bool nested)
       {
       // A vectorized sub-transform wants a length divisible by 16 (cfftp_soa).
       if (vectorize)
@@ -893,11 +893,15 @@ template <typename Tfs> class cfftpblue: public cfftpass_impl<cfftpblue<Tfs>,Tfs
       // share one slot. Use a 5-smooth length with a factor of 5 when it
       // avoids a radix-11 pass and saves more than 1% of the padded length.
       const auto shortened = ip*2-2;
-      if ((ip>=137) && (padded%11==0) && (shortened%5==0) &&
-          (padded-shortened>padded/100) &&
-          (util1d::good_size_real_naive(shortened)==shortened))
-        return shortened;
-      return padded;
+      if ((ip<137) || (padded%11!=0) || (shortened%5!=0) ||
+          (padded-shortened<=padded/100) ||
+          (util1d::good_size_real_naive(shortened)!=shortened))
+        return padded;
+      // Keep the FFT pass count from increasing in nested standalone plans.
+      if (nested && (cfftpass<Tfs>::factorize(shortened).size() >
+                     cfftpass<Tfs>::factorize(padded).size()))
+        return padded;
+      return shortened;
       }
 
     auto WA(size_t x, size_t i) const
@@ -976,7 +980,7 @@ template <typename Tfs> class cfftpblue: public cfftpass_impl<cfftpblue<Tfs>,Tfs
     cfftpblue(size_t l1_, size_t ido_, size_t ip_, const Troots<Tfs> &roots,
       bool vectorize=false, size_t nthreads=1)
       : l1(l1_), ido(ido_), ip(ip_),
-        ip2(convolution_size(ip, vectorize)),
+        ip2(convolution_size(ip, vectorize, (l1==1) && (ido==1) && (roots->size()>ip))),
         subplan(cfftpass<Tfs>::make_pass(ip2, vectorize, nthreads)), wa((ip-1)*(ido-1)),
         bk(ip), bkf(ip2/2+1)
       {
