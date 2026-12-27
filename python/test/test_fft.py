@@ -444,7 +444,7 @@ def test_multi_iter_bug():
 
 
 @pmp("dtype", dtypes)
-@pmp("n,rows", [(256, 9), (400, 9), (1024, 9), (512, 2), (512, 1)])
+@pmp("n,rows", [(256, 9), (400, 9), (512, 1), (512, 2), (512, 9), (1024, 9), (2048, 9)])
 @pmp("inorm", [0, 1, 2])
 def test_real_contiguous_rows(dtype, n, rows, inorm):
     rng = np.random.default_rng(69)
@@ -466,6 +466,26 @@ def test_real_contiguous_rows(dtype, n, rows, inorm):
                 inorm=2-inorm, lastsize=n)
         _assert_close(real, x, 8*tol[dtype])
         np.testing.assert_array_equal(buf[:, n//2+1:], 37+19j)
+
+
+@pmp("dtype", [np.float32, np.float64])
+@pmp("n", [512, 1024, 2048])
+@pmp("inorm", [0, 1, 2])
+def test_real_contiguous_1d(dtype, n, inorm):
+    rng = np.random.default_rng(70)
+    real = rng.standard_normal(n).astype(dtype)
+    # Explicit output with guard slots and a complex-element alignment offset.
+    guard = 37+19j
+    buf = np.full(n//2+3, guard, dtype=ctype[dtype])
+    spectrum = buf[1:-1]
+    ref = np.fft.rfft(real.astype(np.float64),
+                      norm=("backward", "ortho", "forward")[inorm])
+    for forward in (True, False):
+        fft.r2c(real, out=spectrum, forward=forward, inorm=inorm)
+        _assert_close(spectrum, ref if forward else ref.conj(),
+                      max(8*tol[dtype], 1e-14))
+        np.testing.assert_array_equal(spectrum[[0, -1]].imag, 0)
+        np.testing.assert_array_equal(buf[[0, -1]], guard)
 
 
 @pmp("shp", shapes2D+shapes3D)

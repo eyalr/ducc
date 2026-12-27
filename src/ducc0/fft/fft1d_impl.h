@@ -2096,6 +2096,31 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
     Tcpass<Tfs> pass;
     aligned_array<Tcs> tw;
 
+    static constexpr size_t reverse_pairs(size_t lane)
+      { return vl-2-(lane&~size_t(1))+(lane&1); }
+    static constexpr size_t even_lane(size_t lane) { return lane&~size_t(1); }
+    static constexpr size_t odd_lane(size_t lane) { return lane|1; }
+    static constexpr size_t alternating_lane(size_t lane) { return (lane&1) ? lane+vl : lane; }
+    static constexpr size_t rotated_twiddle_lane(size_t lane)
+      { return (lane&1) ? lane-1 : lane+1+vl; }
+
+    // Keep vl/2 complex values interleaved in each SIMD vector.
+    template<typename V> DUCC0_ALWAYS_INLINE static void reconstruct_interleaved(
+      Tcs *lo, Tcs *hi, const Tcs *roots, const V &sign, const V &scale_lo, const V &scale_hi)
+      {
+      auto a = loadu<V>(reinterpret_cast<const Tfs *>(lo));
+      auto b = loadu<V>(reinterpret_cast<const Tfs *>(hi));
+      auto w = loadu<V>(reinterpret_cast<const Tfs *>(roots));
+      auto bc = shuf<reverse_pairs>(b,b)*sign;
+      auto sum = a+bc, diff = a-bc;
+      auto dr = shuf<odd_lane>(diff,diff), di = -shuf<even_lane>(diff,diff);
+      // Match the ordering of products in the separate real/imaginary formulas.
+      auto rot = dr*w + di*shuf<rotated_twiddle_lane>(w,-w);
+      auto upper = scale_hi*(sum-rot);
+      storeu(scale_lo*(sum+rot), reinterpret_cast<Tfs *>(lo));
+      storeu(shuf<reverse_pairs>(upper,upper), reinterpret_cast<Tfs *>(hi));
+      }
+
     // vl complex values at p, optionally in reversed order
     template<typename V> static Cmplx<V> ldv(const Tcs *p, bool rev)
       {
@@ -2214,6 +2239,17 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
       out[M] = Tcs((r0.r-r0.i)*fct, 0);
       for_pairs(nthreads, [&](size_t i, size_t hi)
         {
+        if constexpr (havesimd && is_same_v<Tfs,float> && (vl==8))
+          if ((N==512) || (N==1024) || (N==2048))
+            {
+            using V = typename simd_select<Tfs,vl>::type;
+            constexpr size_t v = vl/2;
+            const V sign = shuf<alternating_lane>(V(Tfs(1)),V(Tfs(-1)));
+            const V scale_lo = shuf<alternating_lane>(V(f),V(fs));
+            const V scale_hi = shuf<alternating_lane>(V(f),V(-fs));
+            for (size_t xi=M-i; (i+v<=hi) && (i+2*v<=xi+2); i+=v, xi-=v)
+              reconstruct_interleaved(out+i, out+xi+1-v, tw.data()+i, sign, scale_lo, scale_hi);
+            }
         if constexpr (havesimd)  // vl pairs at a time; both loaded before either is stored
           {
           using V = typename simd_select<Tfs,vl>::type;
