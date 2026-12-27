@@ -766,14 +766,70 @@ class PyRollingLogMel : public RollingContext
         std::move(history), std::move(scratch)});
       }
 
+    template<typename T, typename Transform>
+    void pool_wide(const vmav<T,2> &history, T *dest, size_t &row,
+      size_t pool_size, const Transform &transform) const
+      {
+      using Acc=conditional_t<is_same_v<T,float>,double,long double>;
+      constexpr size_t width=32;
+      const auto cols=history.shape(1);
+      const Acc scale=Acc(1)/Acc(pool_size);
+      // Each tile revisits the same rows and accumulates its bands chronologically.
+      for (size_t begin=0; begin<cols; begin+=width)
+        {
+        const auto count=min(width, cols-begin);
+        array<Acc,width> sums{};
+        auto current=row;
+        for (size_t frame=0; frame<pool_size; ++frame)
+          {
+          auto src=history.data()+current*cols+begin;
+          for (size_t k=0; k<count; ++k)
+            sums[k]+=transform(src[k]);
+          if (++current==nframes) current=0;
+          }
+        for (size_t k=0; k<count; ++k)
+          dest[begin+k]=T(sums[k]*scale);
+        }
+      const auto tail=nframes-row;
+      row=pool_size<tail ? row+pool_size : pool_size-tail;
+      }
+
+    template<typename T, typename Transform>
+    void pool_history(const vmav<T,2> &history, const vmav<T,2> &dst,
+      size_t row, size_t pool_size, const Transform &transform) const
+      {
+      const auto cols=history.shape(1);
+      if (pool_size>32)
+        {
+        for (size_t group=0; group<dst.shape(0); ++group)
+          pool_wide(history, dst.data()+group*cols, row, pool_size, transform);
+        return;
+        }
+      const T scale=T(1)/T(pool_size);
+      for (size_t group=0; group<dst.shape(0); ++group)
+        {
+        auto dest=dst.data()+group*cols;
+        fill_n(dest, cols, T(0));
+        for (size_t frame=0; frame<pool_size; ++frame)
+          {
+          auto src=history.data()+row*cols;
+          for (size_t k=0; k<cols; ++k)
+            dest[k]+=transform(src[k]);
+          if (++row==nframes) row=0;
+          }
+        for (size_t k=0; k<cols; ++k)
+          dest[k]*=scale;
+        }
+      }
+
     template<typename T> py::object run(const State<T> &state, const py::object &a,
-      const py::object &out)
+      size_t pool_size, const py::object &out)
       {
       CNpArr owner;
       const auto clip=context<T>(a, owner);
       const auto &history=state.history;
       const auto cols=history.shape(1);
-      const array<size_t,2> shape{nframes,cols};
+      const array<size_t,2> shape{nframes/pool_size,cols};
       auto output=rolling_output<T,2>(out, shape, clip.data(), clip.size()*sizeof(T));
       {
       py::gil_scoped_release release;
@@ -783,20 +839,29 @@ class PyRollingLogMel : public RollingContext
       const auto first=(nframes-start)*cols;
       if (!top_db)
         {
-        copy_n(history.data()+start*cols, first, dst.data());
-        copy_n(history.data(), start*cols, dst.data()+first);
+        if (pool_size==1)
+          {
+          copy_n(history.data()+start*cols, first, dst.data());
+          copy_n(history.data(), start*cols, dst.data()+first);
+          }
+        else pool_history(history, dst, start, pool_size, [](T x) { return x; });
         }
       else
         {
         const T peak=*max_element(history.data(), history.data()+history.size());
         const T floor=-T(min(*top_db*(log(10.)/10.), double(numeric_limits<T>::max())));
-        auto write=[&](const T *src, T *dest, size_t length)
+        auto clip_log=[=](T x) { return max(x-peak, floor); };
+        if (pool_size==1)
           {
-          for (size_t i=0; i<length; ++i)
-            dest[i]=max(src[i]-peak, floor);
-          };
-        write(history.data()+start*cols, dst.data(), first);
-        write(history.data(), dst.data()+first, start*cols);
+          auto write=[&](const T *src, T *dest, size_t length)
+            {
+            for (size_t i=0; i<length; ++i)
+              dest[i]=clip_log(src[i]);
+            };
+          write(history.data()+start*cols, dst.data(), first);
+          write(history.data(), dst.data()+first, start*cols);
+          }
+        else pool_history(history, dst, start, pool_size, clip_log);
         }
       }
       return std::move(output->first);
@@ -818,7 +883,29 @@ class PyRollingLogMel : public RollingContext
       }
 
     py::object update(const py::object &a, const py::object &out)
-      { return transaction([&] { return single ? run(*single,a,out) : run(*dbl,a,out); }); }
+      { return transaction([&] { return single ? run(*single,a,1,out) : run(*dbl,a,1,out); }); }
+
+    py::object update_pooled(const py::object &a, const py::object &pool_size,
+      const py::object &out)
+      {
+      return transaction([&]
+        {
+#ifdef DUCC0_USE_NANOBIND
+        using PythonError=py::python_error;
+#else
+        using PythonError=py::error_already_set;
+#endif
+        auto index=PyNumber_Index(pool_size.ptr());
+        if (!index) throw PythonError();
+        auto count=PyLong_AsSsize_t(index);
+        Py_DECREF(index);
+        if (count==-1 && PyErr_Occurred()) throw PythonError();
+        if (count<=0 || nframes%size_t(count)!=0)
+          throw invalid_argument("pool_size must be positive and divide nframes");
+        const auto size=size_t(count);
+        return single ? run(*single,a,size,out) : run(*dbl,a,size,out);
+        });
+      }
   };
 
 class PyRollingWelch : public RollingContext
@@ -1581,6 +1668,14 @@ clamp the result at -top_db * log(10) / 10.
     "window"_a, "hop"_a, "filters"_a, "nframes"_a, "shift"_a, py::kw_only(),
     "log_floor"_a=1e-10, "top_db"_a=None, "nthreads"_a=1);
   bind_rolling(rolling_logmel, static_cast<PyRollingLogMel *>(nullptr));
+  rolling_logmel.def("update_pooled", &PyRollingLogMel::update_pooled,
+    R"""(Update the context and average consecutive groups of logmel frames.
+
+pool_size must be positive and divide nframes. The result has shape
+(nframes // pool_size, filters.shape[1]) and the window's dtype. The mean
+is taken after any top_db normalization and clipping. Input, output and
+history rules are the same as for update.
+)""", "a"_a.none(), "pool_size"_a.none(), py::kw_only(), "out"_a=py::none());
 
   auto rolling_welch=py::class_<PyRollingWelch>(m, "RollingWelch",
     R"""(Compute one-sided Welch density for fixed contexts without detrending.

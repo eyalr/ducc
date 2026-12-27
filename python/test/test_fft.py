@@ -1012,3 +1012,95 @@ def test_rolling_constructor_errors():
             fft.RollingLogMel(window, 4, bank, 7, 3)
     with pytest.raises(errors):
         fft.RollingWelch(window*0, 4, 16., 7, 3)
+
+
+@pmp("dtype", [np.float32, np.float64])
+@pmp("top_db", [None, 80.])
+def test_rolling_logmel_pooled(dtype, top_db):
+    n, hop, nframes, shift, pool_size, bands = 32, 9, 98, 5, 7, 5
+    rng = np.random.default_rng(69137)
+    window = np.hanning(n).astype(dtype)
+    filters = rng.uniform(0, 1, (n//2+1, bands)).astype(dtype)
+    filters[:, -1] = 0
+    rolling = fft.RollingLogMel(window, hop, filters, nframes, shift, top_db=top_db)
+    plan = fft.PowerFilterBank(filters)
+    span = rolling.context_samples
+    samples = rng.normal(size=span+24*shift*hop).astype(dtype)
+    out = np.empty((nframes//pool_size, bands), dtype=dtype)
+
+    for i, start in enumerate(range(0, 25*shift*hop, shift*hop)):
+        clip = samples[start:start+span]
+        expected = plan.apply(clip, window, hop, log_floor=1e-10)
+        if top_db is not None:
+            expected = np.maximum(expected-expected.max(), -top_db*np.log(10)/10)
+        if i % 4 == 1:
+            got = rolling.update(clip)
+        else:
+            expected = expected.reshape(-1, pool_size, bands).mean(axis=1)
+            if i == 0:
+                retained = got = rolling.update_pooled(clip, pool_size)
+                snapshot = retained.copy()
+            else:
+                got = rolling.update_pooled(clip, pool_size, out=out)
+                assert got is out
+        assert got.dtype == dtype
+        assert_allclose(got, expected, rtol=8*tol[dtype], atol=8*tol[dtype])
+        if i:
+            got.fill(0)
+    np.testing.assert_array_equal(retained, snapshot)
+
+
+def test_rolling_logmel_pooled_clips_before_averaging():
+    window = np.ones(2)
+    filters = np.array([[1., 0.], [0., 0.]])
+    rolling = fft.RollingLogMel(window, 2, filters, 6, 2, top_db=20.)
+    samples = np.repeat([100., 1., 1., 1., 2., 1., 1., 1.], 2)
+    floor = -2*np.log(10)
+    first = rolling.update_pooled(samples[:12], 3)
+    assert_allclose(first, [[2*floor/3, floor], [floor, floor]])
+    second = rolling.update_pooled(samples[4:], 3)
+    assert_allclose(second, [[-2*np.log(4)/3, floor], [-np.log(4), floor]])
+
+
+def test_rolling_logmel_pooled_errors_reset_history():
+    rng = np.random.default_rng(10821)
+    window = np.ones(8)
+    filters = np.ones((5, 3))
+    rolling = fft.RollingLogMel(window, 4, filters, 14, 5)
+    pool_size = 7
+    a, b = rng.normal(size=(2, rolling.context_samples))
+    expected = rolling.update_pooled(b, pool_size)
+    readonly = np.empty_like(expected)
+    readonly.flags.writeable = False
+    overlapping = a[1:expected.size+1].reshape(expected.shape)
+    invalid_calls = [
+        (a, 0, None), (a, -1, None), (a, 4, None), (a, 1 << 100, None),
+        (a[:-1], pool_size, None), (a[::-1], pool_size, None),
+        (a, pool_size, readonly), (a, pool_size, overlapping),
+        (a, pool_size, np.empty_like(expected, dtype=np.float32)),
+        (a, pool_size, np.empty(expected.shape[::-1]).T),
+        (a, pool_size, np.empty((1, expected.shape[1]))),
+    ]
+    for clip, size, out in invalid_calls:
+        rolling.reset()
+        rolling.update(a)
+        with pytest.raises((TypeError, RuntimeError, ValueError, OverflowError)):
+            rolling.update_pooled(clip, size, out=out)
+        np.testing.assert_array_equal(rolling.update_pooled(b, pool_size), expected)
+
+
+@pmp("dtype", [np.float32, np.float64])
+def test_rolling_logmel_pooled_large_group_accuracy(dtype):
+    nframes, shift, bands = 8192, 17, 65
+    floor = dtype(1e-8)
+    window = np.ones(1, dtype=dtype)
+    filters = np.ones((1, bands), dtype=dtype)
+    rolling = fft.RollingLogMel(window, 1, filters, nframes, shift, log_floor=float(floor))
+    samples = np.zeros(nframes+shift, dtype=dtype)
+    expected = dtype(np.log(float(floor)))
+    accumulator = np.float64 if dtype == np.float32 else np.longdouble
+    rtol = max(3*np.finfo(dtype).eps, nframes*np.finfo(accumulator).eps)
+    for start in (0, shift):
+        got = rolling.update_pooled(samples[start:start+nframes], nframes)
+        assert got.shape == (1, bands) and got.dtype == dtype
+        assert_allclose(got, expected, rtol=rtol, atol=0)
