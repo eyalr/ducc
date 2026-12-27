@@ -2431,6 +2431,63 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
       return true;
       }
 
+    // The forward and inverse real transforms visit the same pairs. Keep the
+    // reconstructed bins in registers while applying the response.
+    template<typename U> DUCC0_ALWAYS_INLINE static pair<Cmplx<U>,Cmplx<U>> filter_pair(
+      const Cmplx<U> &a, const Cmplx<U> &b, const Cmplx<U> &w,
+      const Cmplx<U> &h1, const Cmplx<U> &h2, Tfs fct, bool midpoint=false)
+      {
+      constexpr Tfs half=Tfs(0.5);
+      auto sum=a+b.conj();
+      auto diff=a-b.conj();
+      auto rot=Cmplx<U>(diff.i, -diff.r)*w;
+      auto upper=((sum-rot)*half).conj();
+      auto lower=midpoint ? upper : (sum+rot)*half;
+      lower *= h1;
+      upper *= h2;
+      sum=lower+upper.conj();
+      diff=(lower-upper.conj())*w.conj();
+      rot=Cmplx<U>(-diff.i, diff.r);
+      return {(sum+rot)*fct, ((sum-rot)*fct).conj()};
+      }
+
+    bool exec_filter(const Tfs *in, Tfs *out, const Tcs *response,
+      Tfs fct, size_t nthreads) const override
+      {
+      const size_t M=N/2;
+      scratch_space<Tcs> sbuf(M+numpy_bufsize());
+      auto c=sbuf.data(), work=c+M;
+      c2c(reinterpret_cast<const Tcs *>(in), c, work, true, nthreads);
+      auto r0=c[0];
+      const Tfs dc=(r0.r+r0.i)*response[0].r, nyquist=(r0.r-r0.i)*response[M].r;
+      c[0]=Tcs(fct*(dc+nyquist), fct*(dc-nyquist));
+      for_pairs(nthreads, [&](size_t i, size_t hi)
+        {
+        size_t xi=M-i;
+        if constexpr (havesimd)
+          {
+          using V=typename simd_select<Tfs,vl>::type;
+          // The midpoint shares its low and high slot and is handled below.
+          for (; (i+vl<=hi) && (i+2*vl<=xi+1); i+=vl, xi-=vl)
+            {
+            auto [lo,up]=filter_pair(ldv<V>(c+i, false), ldv<V>(c+xi+1-vl, true),
+              ldv<V>(tw.data()+i, false), ldv<V>(response+i, false),
+              ldv<V>(response+xi+1-vl, true), fct);
+            stv(lo, c+i, false);
+            stv(up, c+xi+1-vl, true);
+            }
+          }
+        for (; (i<hi) && (i<=xi); ++i, --xi)
+          {
+          auto [lo,up]=filter_pair(c[i], c[xi], tw[i], response[i], response[xi], fct, i==xi);
+          c[i]=lo;
+          c[xi]=up;
+          }
+        });
+      c2c(c, reinterpret_cast<Tcs *>(out), work, false, nthreads);
+      return true;
+      }
+
     rfftp_complexify(size_t N_, const Troots<Tfs> &roots, bool vectorize=false,
       size_t nthreads=1)
       : N(N_), pass(cfftpass<Tfs>::make_pass(N/2, vectorize, nthreads)), tw(N/4+1)

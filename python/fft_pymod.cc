@@ -193,6 +193,27 @@ NpArr r2c(const CNpArr &in, const OptAxes &axes_, bool forward,
     nthreads))
   }
 
+template<typename T> static NpArr filter_axis_internal(const CNpArr &in,
+  const CNpArr &response, const OptNpArr &out_, size_t nthreads)
+  {
+  auto ain = to_cfmav<T>(in, "a");
+  auto h = to_cfmav<complex<T>>(response, "response");
+  auto [out, aout] = get_OptNpArr_and_vfmav<T>(out_, ain.shape(), "out");
+  {
+  py::gil_scoped_release release;
+  DUCC0_NAMESPACE::filter_axis(ain, h, aout, nthreads);
+  }
+  return out;
+  }
+
+NpArr filter_axis(const CNpArr &in, const CNpArr &response,
+  const OptNpArr &out_, size_t nthreads)
+  {
+  if (isPyarr<f64>(in)) return filter_axis_internal<double>(in, response, out_, nthreads);
+  if (isPyarr<f32>(in)) return filter_axis_internal<float>(in, response, out_, nthreads);
+  throw runtime_error("a must have dtype float32 or float64");
+  }
+
 template<typename T> static NpArr r2r_fftpack_internal(const CNpArr &in,
   const OptAxes &axes_, bool real2hermitian, bool forward, int inorm,
   const OptNpArr &out_, size_t nthreads)
@@ -584,6 +605,33 @@ Mathematically this function performs exactly the same operations as
 array will be cut from ``n`` entries to ``n//2+1`` entries along ``axes[-1]``.
 )""";
 
+const char *filter_axis_DS = R"""(Applies a frequency response along the last axis.
+
+Computes the real forward FFT, multiplies the nonnegative frequency bins
+by the response, and computes the inverse real FFT with a factor of 1/n,
+where n is the length of the last axis.
+
+Parameters
+----------
+a : numpy.ndarray
+    Aligned, C-contiguous float32 or float64 array with a nonempty last axis.
+response : numpy.ndarray
+    Aligned, contiguous one-dimensional complex64 or complex128 array with
+    n//2+1 entries and precision matching a. The imaginary parts at DC and
+    at Nyquist (for even n) are ignored.
+out : numpy.ndarray, optional
+    Aligned, C-contiguous destination with the same shape and dtype as a.
+    It can be a itself. Partial overlap with a and any overlap with
+    response are disallowed.
+nthreads : int, optional
+    Number of threads. If zero, use the default number of threads.
+
+Returns
+-------
+numpy.ndarray
+    The filtered real array, or out if supplied.
+)""";
+
 const char *c2r_DS = R"""(Performs an FFT whose output is strictly real.
 
 Parameters
@@ -951,6 +999,8 @@ void add_fft(py::module_ &msup)
   m.def("c2r", c2r, c2r_DS, "a"_a, "axes"_a=None, "lastsize"_a=0,
     "forward"_a=true, "inorm"_a=0, "out"_a=None, "nthreads"_a=1,
     "allow_overwriting_input"_a=false);
+  m.def("filter_axis", filter_axis, filter_axis_DS, "a"_a, "response"_a,
+    py::kw_only(), "out"_a=None, "nthreads"_a=1);
   m.def("r2r_fftpack", r2r_fftpack, r2r_fftpack_DS, "a"_a, "axes"_a,
     "real2hermitian"_a, "forward"_a, "inorm"_a=0, "out"_a=None, "nthreads"_a=1);
   m.def("r2r_fftw", r2r_fftw, r2r_fftw_DS, "a"_a, "axes"_a,

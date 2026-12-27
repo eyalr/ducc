@@ -437,6 +437,52 @@ def test_convolve_axis_zero_sized_output():
     assert resc.shape == (10, 0)
 
 
+@pmp("dtype", (np.float32, np.float64))
+@pmp("shape", ((255,), (3, 7, 256), (5, 512)))
+def test_filter_axis(dtype, shape):
+    rng = np.random.default_rng(42)
+    n = shape[-1]
+    a = rng.standard_normal(shape).astype(dtype)
+    response = (rng.standard_normal(n // 2 + 1)
+                + 1j * rng.standard_normal(n // 2 + 1)).astype(ctype[dtype])
+    expected = np.fft.irfft(np.fft.rfft(a.astype(np.float64)) * response, n=n)
+
+    actual = fft.filter_axis(a, response)
+    assert actual.dtype == dtype
+    assert actual.shape == shape
+    _assert_close(actual, expected, tol[dtype])
+
+    out = np.empty_like(a)
+    assert fft.filter_axis(a, response, out=out, nthreads=2) is out
+    _assert_close(out, expected, tol[dtype])
+
+    assert fft.filter_axis(a, response, out=a) is a
+    _assert_close(a, expected, tol[dtype])
+
+
+def test_filter_axis_empty_batch():
+    a = np.empty((3, 0, 8), dtype=np.float32)
+    response = np.ones(5, dtype=np.complex64)
+    out = np.empty_like(a)
+    assert fft.filter_axis(a, response, out=out) is out
+    assert fft.filter_axis(a, response).shape == a.shape
+
+
+def test_filter_axis_invalid_arguments():
+    a = np.zeros(16)
+    response = np.ones(9, dtype=np.complex128)
+    with pytest.raises(RuntimeError):
+        fft.filter_axis(a, response[:-1])
+    with pytest.raises(RuntimeError):
+        fft.filter_axis(a, response[None, :])
+    with pytest.raises(RuntimeError):
+        fft.filter_axis(a[::-1], response)
+    with pytest.raises(RuntimeError):
+        fft.filter_axis(a, response, out=np.empty((1, 16)))
+    with pytest.raises(RuntimeError):
+        fft.filter_axis(a[:-1], response[:-1], out=a[1:])
+
+
 def test_multi_iter_bug():
     a=np.zeros((128000,),dtype=np.complex128)
     # this used to raise an exception

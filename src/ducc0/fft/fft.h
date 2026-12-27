@@ -328,6 +328,9 @@ template <typename Tfs> class rfftpass
     virtual bool exec_c2r(const Cmplx<Tfs> * /*in*/, Tfs * /*out*/, Tfs /*fct*/,
       bool /*conj*/, size_t /*nthreads*/) const
       { return false; }
+    virtual bool exec_filter(const Tfs * /*in*/, Tfs * /*out*/,
+      const Cmplx<Tfs> * /*response*/, Tfs /*fct*/, size_t /*nthreads*/) const
+      { return false; }
 
     static vector<size_t> factorize(size_t N)
       {
@@ -566,6 +569,31 @@ template<typename Tfs> class pocketfft_r
       if (i<N) out[i] = in[ii].r*fct;
       scratch_space<Tfs> buf(bufsize());
       exec_copyback(out, buf.data(), Tfs(1), false);
+      }
+    template<typename Tfd> DUCC0_NOINLINE Tfd *exec_filter_packed(Tfd *line, Tfd *work,
+      const Cmplx<Tfs> *response, Tfs fct) const
+      {
+      auto scratch = work+N*plan->needs_copy();
+      auto res = plan->exec(line, work, scratch, true, nthreads);
+      res[0] *= response[0].r*fct;
+      size_t i=1, k=1;
+      for (; i+1<N; i+=2, ++k)
+        {
+        auto val = Cmplx<Tfd>(res[i], res[i+1])*response[k];
+        res[i] = val.r*fct;
+        res[i+1] = val.i*fct;
+        }
+      if (i<N) res[i] *= response[k].r*fct;
+      // The forward result is in either line or the plan's copy buffer.
+      return plan->exec(res, res==line ? work : line, scratch, false, nthreads);
+      }
+    void exec_filter(const Tfs *in, Tfs *out, const Cmplx<Tfs> *response, Tfs fct) const
+      {
+      if (plan->exec_filter(in, out, response, fct, nthreads)) return;
+      scratch_space<Tfs> buf(N+bufsize());
+      auto line = buf.data();
+      copy_n(in, N, line);
+      copy_n(exec_filter_packed(line, line+N, response, fct), N, out);
       }
   };
 
@@ -1123,6 +1151,8 @@ template<typename T> DUCC0_NOINLINE void c2r_mut(const vfmav<complex<T>> &in,
   const vfmav<T> &out, const shape_t &axes, bool forward, T fct,
   size_t nthreads=1);
 
+template<typename T> DUCC0_NOINLINE void filter_axis(const cfmav<T> &in,
+  const cfmav<complex<T>> &response, const vfmav<T> &out, size_t nthreads=1);
 template<typename T> DUCC0_NOINLINE void r2r_fftpack(const cfmav<T> &in,
   const vfmav<T> &out, const shape_t &axes, bool real2hermitian, bool forward,
   T fct, size_t nthreads=1);
@@ -1251,6 +1281,7 @@ using detail_fft::c2c;
 using detail_fft::c2r;
 using detail_fft::c2r_mut;
 using detail_fft::r2c;
+using detail_fft::filter_axis;
 using detail_fft::r2r_fftpack;
 using detail_fft::r2r_fftw;
 using detail_fft::r2r_separable_hartley;

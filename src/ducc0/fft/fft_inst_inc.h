@@ -75,6 +75,8 @@ template void c2r(const cfmav<complex<T>> &in,
 template void c2r_mut(const vfmav<complex<T>> &in,
   const vfmav<T> &out, const shape_t &axes, bool forward, T fct,
   size_t nthreads);
+template void filter_axis(const cfmav<T> &in, const cfmav<complex<T>> &response,
+  const vfmav<T> &out, size_t nthreads);
 template void r2r_fftpack(const cfmav<T> &in,
   const vfmav<T> &out, const shape_t &axes, bool real2hermitian, bool forward,
   T fct, size_t nthreads);

@@ -1505,6 +1505,27 @@ template<typename T> DUCC0_NOINLINE void binary_c2r(const cfmav<complex<T>> &in,
     }
   }
 
+template<typename T> DUCC0_NOINLINE void filter_axis_batched(const cfmav<T> &in,
+  const vfmav<T> &out, size_t axis, const Cmplx<T> *response, T fct, size_t nthreads)
+  {
+  constexpr size_t vlen=fft1d_max_simdlen<T>;
+  const size_t n=in.shape(axis);
+  const auto plan=get_plan<pocketfft_r<T>>(n, false);
+  const size_t nth=util::thread_count(nthreads, in, axis, vlen, sizeof(T));
+  execParallel(nth, [&](Scheduler &sched)
+    {
+    multi_iter<fft1d_max_simdlen<T>> it(in, out, axis, sched.num_threads(), sched.thread_num());
+    TmpStorage<T,T> storage(it.remaining(), n, plan->bufsize(), 1, false);
+    walk_lines(it, storage, vlen, vlen, [&](auto &st, auto)
+      {
+      auto data=st.dataBuf();
+      copy_input(it, in, data);
+      auto res=plan->exec_filter_packed(data, st.transformBuf(), response, fct);
+      copy_output(it, res, out);
+      });
+    });
+  }
+
 } // unnamed namespace
 
 template<typename T> DUCC0_NOINLINE void c2c(const cfmav<complex<T>> &in,
@@ -1546,6 +1567,53 @@ template<typename T> DUCC0_NOINLINE void dst(const cfmav<T> &in, const vfmav<T> 
     general_nd<T_dcst4<T>>(in, out, axes, fct, nthreads, exec);
   else
     general_nd<T_dcst23<T>>(in, out, axes, fct, nthreads, exec);
+  }
+
+template<typename T> DUCC0_NOINLINE void filter_axis(const cfmav<T> &in,
+  const cfmav<complex<T>> &response, const vfmav<T> &out, size_t nthreads)
+  {
+  MR_assert(in.ndim()>0, "arrays must be at least 1D");
+  MR_assert(in.conformable(out), "array sizes are not conformable");
+  const size_t axis=in.ndim()-1, n=in.shape(axis);
+  MR_assert(n>0, "no zero-sized FFTs");
+  MR_assert(response.ndim()==1 && response.size()==n/2+1, "invalid response shape");
+  MR_assert(response.contiguous(), "response must be contiguous");
+  if (in.size()==0) return;
+  MR_assert(in.contiguous() && out.contiguous(), "input and output must be C-contiguous");
+
+  const auto src=reinterpret_cast<uintptr_t>(in.data());
+  const auto dst=reinterpret_cast<uintptr_t>(out.data());
+  const auto rsp=reinterpret_cast<uintptr_t>(response.data());
+  MR_assert(src%alignof(T)==0 && dst%alignof(T)==0 && rsp%alignof(complex<T>)==0,
+    "input, output and response must be aligned");
+  MR_assert(in.size()<=numeric_limits<uintptr_t>::max()/sizeof(T)
+    && response.size()<=numeric_limits<uintptr_t>::max()/sizeof(complex<T>),
+    "array size is too large");
+  const auto signal_bytes=in.size()*sizeof(T), response_bytes=response.size()*sizeof(complex<T>);
+  MR_assert(src==dst || (src<dst ? dst-src : src-dst)>=signal_bytes,
+    "input and output may only overlap for an exact in-place transform");
+  MR_assert(rsp<=dst ? dst-rsp>=response_bytes : rsp-dst>=signal_bytes,
+    "response and output must not overlap");
+
+  const auto *h=reinterpret_cast<const Cmplx<T> *>(response.data());
+  const size_t nrows=in.size()/n;
+  const T fct=T(1)/T(n);
+
+  constexpr size_t vlen=fft1d_max_simdlen<T>;
+  if constexpr (vlen>1)
+    if (nrows>=vlen)
+      return filter_axis_batched(in, out, axis, h, fct, nthreads);
+
+  const auto plan=get_plan<pocketfft_r<T>>(n, true, nrows==1 ? util::nthreads_1d(nthreads) : 1);
+  if (nrows==1)
+    return plan->exec_filter(in.data(), out.data(), h, fct);
+  const size_t nth=util::thread_count(nthreads, in, axis, 1, sizeof(T));
+  execParallel(nrows, nth, [&](size_t lo, size_t hi)
+    {
+    scratch_base::scoped_cache cache;
+    for (size_t i=lo; i<hi; ++i)
+      plan->exec_filter(in.data()+i*n, out.data()+i*n, h, fct);
+    });
   }
 
 template<typename T> DUCC0_NOINLINE void r2c(const cfmav<T> &in,
