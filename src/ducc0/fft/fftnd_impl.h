@@ -1527,14 +1527,120 @@ inline bool finite_spectral_parameter(double x)
 
 template<typename T> using power_acc_t = conditional_t<is_same_v<T,float>,double,T>;
 
+// The same half-length transform and recombination as rfftp_complexify,
+// with the final bins written as power instead of packed complex values.
+template<typename T> class WindowPowerPlan
+  {
+  private:
+    static constexpr auto vl=fft1d_max_simdlen<T>;
+    using C=Cmplx<T>;
+    size_t half, copy_size, work_size;
+    Tcpass<T> pass;
+    aligned_array<T> tw;
+
+    template<bool accumulate> void write_power(const C * DUCC0_RESTRICT v,
+      T * DUCC0_RESTRICT out) const
+      {
+      const auto quarter=half/2;
+      const T *wr=tw.data(), *wi=wr+quarter;
+      auto put = [&](size_t k, T p) DUCC0_LAMBDA_INLINE
+        {
+        if constexpr (accumulate) out[k]+=p;
+        else out[k]=p;
+        };
+      T dc=v[0].r+v[0].i, nyquist=v[0].r-v[0].i;
+      put(0, dc*dc);
+      put(half, nyquist*nyquist);
+      size_t i=1, j=half-1;
+      if constexpr ((vl>1) && simd_exists<T,vl>)
+        {
+        using V=typename simd_select<T,vl>::type;
+        for (; i+2*vl<=j+2; i+=vl, j-=vl)
+          {
+          const auto high=j+1-vl;
+          auto a=vload<V>(v+i), b=vload<V>(v+high);
+          b.r=shuf<sh_rev<vl>>(b.r,b.r);
+          b.i=shuf<sh_rev<vl>>(b.i,b.i);
+          V tr=loadu<V>(wr+i-1), ti=loadu<V>(wi+i-1);
+          V er=a.r+b.r, ei=a.i-b.i, dr=a.i+b.i, di=b.r-a.r;
+          V xr=dr*tr-di*ti, xi=dr*ti+di*tr;
+          V lr=T(0.5)*(er+xr), li=T(0.5)*(ei+xi);
+          V hr=T(0.5)*(er-xr), hi=T(0.5)*(xi-ei);
+          V lo=lr*lr+li*li, hi_power=hr*hr+hi*hi;
+          hi_power=shuf<sh_rev<vl>>(hi_power,hi_power);
+          // The two blocks can share the middle bin. Read both original
+          // sums before writing either so that it contributes only once.
+          if constexpr (accumulate)
+            {
+            lo+=loadu<V>(out+i);
+            hi_power+=loadu<V>(out+high);
+            }
+          storeu(lo, out+i);
+          storeu(hi_power, out+high);
+          }
+        }
+      for (; i<=j; ++i, --j)
+        {
+        auto a=v[i], b=v[j];
+        T er=a.r+b.r, ei=a.i-b.i, dr=a.i+b.i, di=b.r-a.r;
+        T xr=dr*wr[i-1]-di*wi[i-1], xi=dr*wi[i-1]+di*wr[i-1];
+        T lr=T(0.5)*(er+xr), li=T(0.5)*(ei+xi);
+        T hr=T(0.5)*(er-xr), hi=T(0.5)*(xi-ei);
+        if (i!=j) put(i, lr*lr+li*li);
+        put(j, hr*hr+hi*hi);
+        }
+      }
+
+  public:
+    WindowPowerPlan(size_t n, bool vectorize, size_t nthreads)
+      : half(n/2), pass(cfftpass<T>::make_pass(half, vectorize, nthreads)), tw(2*(n/4))
+      {
+      copy_size=half*pass->needs_copy();
+      work_size=2*(copy_size+pass->bufsize());
+      UnityRoots<T,C> roots(n);
+      for (size_t i=1; i<=n/4; ++i)
+        {
+        auto w=roots[i].conj();
+        tw[i-1]=w.r;
+        tw[n/4+i-1]=w.i;
+        }
+      }
+
+    size_t footprint() const { return pass->footprint()+tw.size()*sizeof(T); }
+    size_t bufsize(bool reuse_for_power) const
+      { return reuse_for_power ? max(work_size, half+1) : work_size; }
+
+    template<bool accumulate> T *exec(T *frame, T *tmp, T *out=nullptr) const
+      {
+      auto in=reinterpret_cast<C *>(frame), copy=reinterpret_cast<C *>(tmp);
+      auto v=pass->exec(in, copy, copy+copy_size, true);
+      // If the consumer needs a power row, reuse the region without FFT data.
+      if (!out) out=(v==in) ? tmp : frame;
+      write_power<accumulate>(v, out);
+      return out;
+      }
+  };
+
+template<typename T> shared_ptr<WindowPowerPlan<T>> get_window_power_plan(size_t n)
+  {
+  constexpr auto vl=fft1d_max_simdlen<T>;
+  if constexpr ((vl>1) && simd_exists<T,vl>)
+    if (((n&1)==0) && (n>=4*vl) && (n<=4096))
+      return get_plan<WindowPowerPlan<T>>(n, true);
+  return nullptr;
+  }
+
 // Each worker consumes a single frame at a time, except when grouping
 // odd-length transforms in SIMD lanes. Neither path stores a full clip.
 template<bool need_power, typename T, typename Consume> void reduce_windowed(const cmav<T,1> &in,
   const cmav<T,1> &window, size_t hop, size_t count, size_t nt, bool detrend,
-  const Consume &consume)
+  const Consume &consume, power_acc_t<T> *sums=nullptr)
   {
   const auto n=window.size();
-  auto plan=get_plan<pocketfft_r<T>>(n, true);
+  shared_ptr<WindowPowerPlan<T>> power_plan;
+  if constexpr (need_power || is_same_v<T,power_acc_t<T>>)
+    power_plan=get_window_power_plan<T>(n);
+  auto plan=power_plan ? nullptr : get_plan<pocketfft_r<T>>(n, true);
   execParallel(count, nt, [&](size_t tid, size_t lo, size_t hi)
     {
     const size_t bins=n/2+1;
@@ -1556,7 +1662,9 @@ template<bool need_power, typename T, typename Consume> void reduce_windowed(con
           }
         return;
         }
-    aligned_array<T> buf(n+plan->bufsize()+4096/sizeof(T)+(need_power ? bins : 0));
+    const size_t scratch=power_plan ? power_plan->bufsize(need_power)
+      : plan->bufsize()+(need_power ? bins : 0);
+    aligned_array<T> buf(n+scratch+4096/sizeof(T));
     T *frame=buf.data(), *tmp=frame+n+skew(frame, frame+n);
     const auto si=in.stride(0), sw=window.stride(0);
     for (size_t j=lo; j<hi; ++j)
@@ -1575,6 +1683,14 @@ template<bool need_power, typename T, typename Consume> void reduce_windowed(con
       else
         for (size_t k=0; k<n; ++k)
           frame[k]=src[ptrdiff_t(k)*si]*window.data()[ptrdiff_t(k)*sw];
+      if (power_plan)
+        {
+        if constexpr (need_power)
+          consume(tid, j, power_plan->template exec<false>(frame, tmp), false);
+        else if constexpr (is_same_v<T,power_acc_t<T>>)
+          power_plan->template exec<true>(frame, tmp, sums+tid*bins);
+        continue;
+        }
       const T *v=plan->exec(frame, tmp, T(1), true);
       if constexpr (need_power)
         {
@@ -1693,7 +1809,7 @@ template<typename T> DUCC0_NOINLINE void welch_density(const cmav<T,1> &in,
       for (size_t k=1; k<=(n-1)/2; ++k)
         s[k]+=A(v[2*k-1])*v[2*k-1]+A(v[2*k])*v[2*k];
       if ((n&1)==0) s[n/2]+=A(v[n-1])*v[n-1];
-      });
+      }, sums.data());
   for (size_t t=1; t<nt; ++t)
     for (size_t k=0; k<bins; ++k) sums[k]+=sums[t*bins+k];
   A scale=A(1)/energy/A(count)/A(fs);
@@ -1917,7 +2033,8 @@ template<typename T> DUCC0_NOINLINE void windowed_spectrum(const cmav<T,1> &in,
   check_input(in);
   check_input(window);
 
-  auto plan = get_plan<pocketfft_r<T>>(n, true);
+  auto power_plan = power ? get_window_power_plan<T>(n) : nullptr;
+  auto plan = power_plan ? nullptr : get_plan<pocketfft_r<T>>(n, true);
   execParallel(count, min(count, adjust_nthreads(nthreads)), [&](size_t lo, size_t hi)
     {
     // Odd lengths lack the even-size plan's vectorized half-size FFT.
@@ -1961,7 +2078,8 @@ template<typename T> DUCC0_NOINLINE void windowed_spectrum(const cmav<T,1> &in,
         }
     // Consume the packed real FFT result directly. Each worker reuses
     // one frame and the plan's scratch space, independent of clip length.
-    aligned_array<T> buf(n+plan->bufsize()+4096/sizeof(T));
+    const size_t scratch=power_plan ? power_plan->bufsize(false) : plan->bufsize();
+    aligned_array<T> buf(n+scratch+4096/sizeof(T));
     T *frame=buf.data(), *tmp=frame+n+skew(frame, frame+n);
     const auto si=in.stride(0), sw=window.stride(0);
     for (size_t j=lo; j<hi; ++j)
@@ -1972,8 +2090,13 @@ template<typename T> DUCC0_NOINLINE void windowed_spectrum(const cmav<T,1> &in,
       else
         for (size_t k=0; k<n; ++k)
           frame[k]=src[ptrdiff_t(k)*si]*window.data()[ptrdiff_t(k)*sw];
-      const T *v=plan->exec(frame, tmp, T(1), true);
       T *row=out.data()+j*bins;
+      if (power_plan)
+        {
+        power_plan->template exec<false>(frame, tmp, row);
+        continue;
+        }
+      const T *v=plan->exec(frame, tmp, T(1), true);
       // FFTPACK order: real DC, pairs of real/imaginary parts, then
       // a real Nyquist bin only for even lengths.
       row[0]=power ? v[0]*v[0] : abs(v[0]);

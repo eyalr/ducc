@@ -698,6 +698,43 @@ def test_welch_density(n, hop, dtype, detrend, nthreads):
             assert np.all(got == 0)
 
 
+@pmp("n", [2, 4, 18, 34, 400, 1024])
+@pmp("dtype", [np.float32, np.float64])
+def test_even_streaming_power(n, dtype):
+    # Mix DC, Nyquist and quarter-rate tones. For lengths divisible by four,
+    # only the small impulses survive cancellation at the other bins.
+    frames = (np.array([1., -2., .5])[:, None] *
+              np.resize([3., 2., 1., -2.], n)).astype(dtype)
+    frames[np.arange(3), [0, n//2, n-1]] += [1/32, -1/16, 1/8]
+    x = frames.ravel()
+    w = np.resize(np.array([1., .5, .75, .25], dtype=dtype), n)
+    frames, window = frames.astype(np.longdouble), w.astype(np.longdouble)
+    amplitude = np.abs(np.fft.rfft(frames * window))
+    # Compare in amplitude units to retain sensitivity at nearly cancelled bins.
+    rtol = 8*tol[dtype]
+    atol = rtol*np.max(np.sum(np.abs(frames * window), axis=1))
+    power = fft.windowed_spectrum(x, w, n, power=True)
+    assert_allclose(np.sqrt(power), amplitude, rtol=rtol, atol=atol)
+
+    bins = sorted({0, n//4, n//2-1, n//2})
+    filters = np.zeros((n//2+1, len(bins)), dtype=dtype)
+    filters[bins, np.arange(len(bins))] = 1
+    bands = fft.PowerFilterBank(filters).apply(x, w, n)
+    assert_allclose(np.sqrt(bands), amplitude[:, bins], rtol=rtol, atol=atol)
+
+    fs = 8000.
+    scale = 1 / (fs * np.dot(window, window))
+    for detrend in (False, True):
+        if detrend:
+            centered = frames - frames.mean(axis=1, keepdims=True)
+            amplitude = np.abs(np.fft.rfft(centered * window))
+        psd = (amplitude**2).mean(axis=0) * scale
+        psd[1:-1] *= 2
+        got = fft.welch_density(x, w, n, fs, detrend=detrend)
+        assert_allclose(np.sqrt(got), np.sqrt(psd), rtol=rtol,
+                        atol=atol*np.sqrt(2*scale))
+
+
 def test_windowed_bandpower_and_welch_density_edges():
     a, w = np.arange(16.), np.ones(8)
     bank = np.broadcast_to(np.ones((1, 2)), (5, 2))
