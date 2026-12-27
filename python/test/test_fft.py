@@ -854,3 +854,161 @@ def test_welch_density_and_windowed_bandpower_batch_edges():
     # Squaring in float would overflow before the sample rate normalization.
     p = g(np.full((4, 2048), 1.e19, 'f'), np.ones(64, 'f'), 16, 65536.)
     assert_allclose(p[:, 0], 1.e38*64/65536, rtol=1.e-6)
+
+
+@pmp("dtype", [np.float32, np.float64])
+@pmp("nframes,shift,top_db", [(7, 3, None), (7, 3, 12.), (4, 6, 12.)])
+def test_rolling_logmel(dtype, nframes, shift, top_db):
+    n, hop = 33, 11
+    rng = np.random.default_rng(32141)
+    window = np.hanning(n).astype(dtype)
+    filters = rng.uniform(0, 1, (n//2+1, 5)).astype(dtype)
+    filters[:, -1] = 0
+    floor = 1e-8
+    rolling = fft.RollingLogMel(window, hop, filters, nframes, shift,
+                                log_floor=floor, top_db=top_db)
+    span = n + (nframes-1)*hop
+    assert rolling.context_samples == span
+    samples = rng.normal(size=span+13*shift*hop).astype(dtype)
+
+    # The transform retains its own window and filter coefficients.
+    plan = fft.PowerFilterBank(filters)
+    reference_window = window.copy()
+    window.fill(0)
+    filters.fill(0)
+
+    out = np.empty((nframes, 5), dtype=dtype)
+    for start in range(0, 14*shift*hop, shift*hop):
+        clip = samples[start:start+span]
+        got = rolling.update(clip, out=out)
+        assert got is out
+        expected = plan.apply(clip, reference_window, hop, log_floor=floor)
+        if top_db is not None:
+            expected = np.maximum(expected-expected.max(), -top_db*np.log(10)/10)
+        assert_allclose(got, expected, rtol=8*tol[dtype], atol=8*tol[dtype])
+
+
+def test_rolling_logmel_drops_previous_peak():
+    window = np.ones(2)
+    filters = np.array([[1.], [0.]])
+    rolling = fft.RollingLogMel(window, 2, filters, 5, 2, top_db=20.)
+    samples = np.repeat([100., 1., 1., 1., 1., 2., 1.], 2)
+    first = rolling.update(samples[:10])
+    second = rolling.update(samples[4:])
+    np.testing.assert_array_equal(first[:1], np.zeros((1, 1)))
+    assert_allclose(first[1:], -2*np.log(10))
+    assert_allclose(second[:, 0], np.array([-1., -1., -1., 0., -1.])*np.log(4),
+                    atol=1e-15)
+
+
+@pmp("dtype", [np.float32, np.float64])
+@pmp("n,hop,nframes,shift", [(32, 9, 7, 3), (33, 9, 8, 2), (33, 9, 4, 4)])
+def test_rolling_welch(dtype, n, hop, nframes, shift):
+    rng = np.random.default_rng(19167)
+    fs = 360.
+    window = np.hanning(n).astype(dtype)
+    span = n + (nframes-1)*hop
+    samples = rng.normal(size=span+13*shift*hop).astype(dtype)
+    rolling = fft.RollingWelch(window, hop, fs, nframes, shift)
+    assert rolling.context_samples == span
+    reference_window = window.astype(np.float64)
+    window.fill(0)
+    out = np.empty(n//2+1)
+    for start in range(0, 14*shift*hop, shift*hop):
+        clip = samples[start:start+span]
+        got = rolling.update(clip, out=out)
+        assert got is out
+        expected = fft.welch_density(clip.astype(np.float64), reference_window, hop, fs)
+        assert_allclose(got, expected, rtol=2e-14, atol=0)
+
+
+@pmp("dtype,level,window_level", [
+    (np.float32, 1e-30, 1e30), (np.float32, 1e19, 1e-30),
+    (np.float64, 1e-150, 1e200), (np.float64, 1e150, 1e-200),
+])
+def test_rolling_welch_range(dtype, level, window_level):
+    n, fs = 64, 65536.
+    window = np.full(n, window_level, dtype=dtype)
+    rolling = fft.RollingWelch(window, 16, fs, 7, 3)
+    samples = np.full(rolling.context_samples, level, dtype=dtype)
+    got = rolling.update(samples)
+    assert got.dtype == np.float64
+    assert_allclose(got[0], float(samples[0])**2*n/fs, rtol=2e-14, atol=0)
+    np.testing.assert_array_equal(got[1:], np.zeros(n//2))
+
+
+def test_rolling_welch_drops_large_power():
+    window = np.ones(8)
+    rolling = fft.RollingWelch(window, 8, 16., 7, 3)
+    samples = np.resize(np.array([1., 0., 0., 0., 0., 0., 0., 0.]), 80)
+    samples[0] = 1e100
+    rolling.update(samples[:56])
+    assert_allclose(rolling.update(samples[24:]), fft.welch_density(samples[24:], window, 8, 16.),
+                    rtol=2e-14, atol=0)
+
+
+@pmp("kind", ["logmel", "welch"])
+def test_rolling_update_errors_reset_history(kind):
+    n, hop, nframes, shift = 8, 4, 7, 3
+    window = np.ones(n)
+    if kind == "logmel":
+        filters = np.ones((n//2+1, 2))
+        rolling = fft.RollingLogMel(window, hop, filters, nframes, shift)
+    else:
+        rolling = fft.RollingWelch(window, hop, 16., nframes, shift)
+    rng = np.random.default_rng(314159)
+    a = rng.normal(size=rolling.context_samples)
+    b = rng.normal(size=rolling.context_samples)
+    b.flags.writeable = False
+    expected = rolling.update(b)
+    snapshot = expected.copy()
+
+    rolling.reset()
+    first = rolling.update(a)
+    overlapping = a[:first.size].reshape(first.shape)
+    readonly = np.empty_like(first)
+    readonly.flags.writeable = False
+    invalid_calls = [
+        (a[:-1], None), (a[::-1], None), (a.astype(np.float32), None),
+        (a, readonly), (a, np.empty_like(first, dtype=np.float32)),
+        (a, np.empty(first.size+1)), (a, overlapping),
+    ]
+    for clip, out in invalid_calls:
+        rolling.reset()
+        np.testing.assert_array_equal(rolling.update(a), first)
+        with pytest.raises((TypeError, RuntimeError, ValueError)):
+            rolling.update(clip, out=out)
+        np.testing.assert_array_equal(rolling.update(b), snapshot)
+    np.testing.assert_array_equal(expected, snapshot)
+
+    # Changing an allocated result cannot affect the internal frame history.
+    rolling.reset()
+    first = rolling.update(a)
+    first.fill(0)
+    next_clip = np.concatenate((a[shift*hop:], b[:shift*hop]))
+    rolling_result = rolling.update(next_clip)
+    rolling.reset()
+    assert_allclose(rolling_result, rolling.update(next_clip), rtol=2e-14, atol=1e-15)
+
+
+def test_rolling_constructor_errors():
+    window = np.ones(8)
+    filters = np.ones((5, 2))
+    errors = (TypeError, RuntimeError, ValueError)
+    for hop, nframes, shift in [(0, 7, 3), (4, 0, 3), (4, 7, 0)]:
+        with pytest.raises(errors):
+            fft.RollingLogMel(window, hop, filters, nframes, shift)
+        with pytest.raises(errors):
+            fft.RollingWelch(window, hop, 16., nframes, shift)
+    for value in (0., -1., np.inf, np.nan):
+        with pytest.raises(errors):
+            fft.RollingLogMel(window, 4, filters, 7, 3, top_db=value)
+        with pytest.raises(errors):
+            fft.RollingLogMel(window, 4, filters, 7, 3, log_floor=value)
+        with pytest.raises(errors):
+            fft.RollingWelch(window, 4, value, 7, 3)
+    for bank in (filters[:-1], filters[:, :0], filters.astype(np.float32), -filters):
+        with pytest.raises(errors):
+            fft.RollingLogMel(window, 4, bank, 7, 3)
+    with pytest.raises(errors):
+        fft.RollingWelch(window*0, 4, 16., 7, 3)

@@ -39,7 +39,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // IMPORTANT: always include "pybind_utils.h" first, even before standard headers
 #include "ducc0/bindings/pybind_utils.h"
 #include "ducc0/fft/fft.h"
+#include <atomic>
 #include <complex>
+#include <cstdint>
+#include <cstring>
 
 namespace DUCC0_NAMESPACE {
 
@@ -517,6 +520,390 @@ class PyPowerFilterBank
       if (dbl) return apply_impl(*dbl, a, window, hop, log_floor, out, nthreads);
       return apply_impl(*extended, a, window, hop, log_floor, out, nthreads);
       }
+  };
+
+// Check nonfinite parameters even when compiled with fast-math.
+static bool rolling_finite(double value)
+  {
+  if constexpr (sizeof(double)==sizeof(uint64_t) && numeric_limits<double>::is_iec559)
+    {
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    const volatile uint64_t raw_bits=bits;
+    return ((raw_bits>>52)&0x7ff)!=0x7ff;
+    }
+  else return abs(value)<=numeric_limits<double>::max();
+  }
+
+template<typename T> static CNpArr rolling_array(const py::object &obj, const char *error)
+  {
+#ifdef DUCC0_USE_NANOBIND
+  CNpArr arr;
+  if (!py::try_cast(obj, arr, false))
+    throw py::type_error(error);
+#else
+  if (!py::isinstance<CNpArr>(obj))
+    throw py::type_error(error);
+  auto arr=py::cast<CNpArr>(obj);
+#endif
+  if (!isPyarr<T>(arr))
+    throw py::type_error(error);
+  return arr;
+  }
+
+template<typename T, size_t ndim>
+using RollingOutput=optional<pair<py::object,vmav<T,ndim>>>;
+
+template<typename T, size_t ndim>
+static RollingOutput<T,ndim> rolling_output(const py::object &out,
+  const array<size_t,ndim> &shape, const void *input, size_t input_bytes)
+  {
+  if (out.is_none()) return nullopt;
+  auto arr=rolling_array<T>(out, "out must have the expected dtype");
+  if (size_t(arr.ndim())!=ndim)
+    throw invalid_argument("out has the wrong shape");
+  for (size_t i=0; i<ndim; ++i)
+    if (size_t(arr.shape(i))!=shape[i])
+      throw invalid_argument("out has the wrong shape");
+  auto view=to_cmav<T,ndim>(arr, "out");
+  if (!view.contiguous() || reinterpret_cast<uintptr_t>(view.data())%alignof(T))
+    throw invalid_argument("out must be C-contiguous and aligned");
+#ifdef DUCC0_USE_NANOBIND
+  NpArr writable;
+  if (!py::try_cast(out, writable, false))
+    throw invalid_argument("out must be writable");
+#else
+  if (!arr.writeable())
+    throw invalid_argument("out must be writable");
+  auto &writable=arr;
+#endif
+  auto src=reinterpret_cast<uintptr_t>(input), dst=reinterpret_cast<uintptr_t>(view.data());
+  if ((src<=dst) ? dst-src<input_bytes : src-dst<view.size()*sizeof(T))
+    throw invalid_argument("out overlaps the input");
+  return make_pair(out, to_vmav<T,ndim>(writable, "out"));
+  }
+
+// Materialize a new result only after the FFT has released its work buffers.
+template<typename T, size_t ndim>
+static const vmav<T,ndim> &rolling_destination(RollingOutput<T,ndim> &output,
+  const array<size_t,ndim> &shape)
+  {
+  if (!output)
+    {
+    py::gil_scoped_acquire acquire;
+#ifdef DUCC0_USE_NANOBIND
+    auto [arr, view]=make_Pyarr_and_vmav<T,ndim>(shape_t(shape.begin(), shape.end()));
+    output.emplace(py::cast(arr), view);
+#else
+    NpArrT<T> arr(shape);
+    vmav<T,ndim> view(arr.mutable_data(), shape);
+    output.emplace(py::object(std::move(arr)), view);
+#endif
+    }
+  return output->second;
+  }
+
+class RollingContext
+  {
+  private:
+    atomic<bool> busy{false};
+    struct Mutation
+      {
+      atomic<bool> &busy;
+      explicit Mutation(atomic<bool> &flag): busy(flag)
+        {
+        if (busy.exchange(true))
+          throw runtime_error("rolling feature is already in use");
+        }
+      ~Mutation() { busy.store(false); }
+      };
+
+    bool valid=false;
+    size_t start=0;
+    void discard() { valid=false; start=0; }
+
+  protected:
+    const size_t hop, nframes, shift, nthreads, samples;
+
+    static size_t span(const CNpArr &w, size_t hop, size_t nframes, size_t shift)
+      {
+      if (w.ndim()!=1 || w.shape(0)==0)
+        throw invalid_argument("window must be a nonempty one-dimensional array");
+      if (!hop || !nframes || !shift)
+        throw invalid_argument("hop, nframes and shift must be positive");
+      if (!isPyarr<float>(w) && !isPyarr<double>(w))
+        throw py::type_error("window must use float32 or float64");
+      const size_t n=w.shape(0);
+      const auto limit=size_t(PTRDIFF_MAX)/(isPyarr<float>(w) ? sizeof(float) : sizeof(double));
+      if (n>limit || nframes-1>(limit-n)/hop)
+        throw invalid_argument("rolling context is too large");
+      return n+(nframes-1)*hop;
+      }
+
+    RollingContext(const CNpArr &w, size_t hop_, size_t nframes_,
+      size_t shift_, size_t nthreads_)
+      : hop(hop_), nframes(nframes_), shift(shift_), nthreads(nthreads_),
+        samples(span(w, hop, nframes, shift)) {}
+
+    template<typename Func> py::object transaction(const Func &run)
+      {
+      Mutation guard(busy);
+      try
+        {
+        auto result=run();
+        valid=true;
+        return result;
+        }
+      catch (...)
+        {
+        discard();
+        throw;
+        }
+      }
+
+    template<typename T> cmav<T,1> context(const py::object &obj, CNpArr &owner) const
+      {
+      owner=rolling_array<T>(obj, "context and window dtypes must match");
+      constexpr auto error="expected a contiguous context of context_samples samples";
+      if (owner.ndim()!=1 || size_t(owner.shape(0))!=samples)
+        throw invalid_argument(error);
+      auto view=to_cmav<T,1>(owner, "a");
+      if (!view.contiguous())
+        throw invalid_argument(error);
+      if (reinterpret_cast<uintptr_t>(view.data())%alignof(T))
+        throw invalid_argument("context must be aligned");
+      return view;
+      }
+
+    template<typename T, typename Input, typename Compute>
+    size_t advance(const vmav<T,2> &history, const vmav<T,2> &scratch,
+      const cmav<Input,1> &in, const Compute &compute)
+      {
+      const auto cols=history.shape(1);
+      if (!valid || shift>=nframes)
+        {
+        compute(in, history);
+        start=0;
+        return start;
+        }
+      const auto offset=(nframes-shift)*hop, tail=nframes-start;
+      cmav<Input,1> entering(in.data()+offset, {samples-offset});
+      if (shift<=tail)
+        compute(entering, vmav<T,2>(history.data()+start*cols, {shift,cols}));
+      else
+        {
+        compute(entering, scratch);
+        copy_n(scratch.data(), tail*cols, history.data()+start*cols);
+        copy_n(scratch.data()+tail*cols, (shift-tail)*cols, history.data());
+        }
+      start=(shift<tail) ? start+shift : shift-tail;
+      return start;
+      }
+
+    template<typename T> vmav<T,2> make_history(size_t cols) const
+      {
+      if (cols==0 || nframes>size_t(PTRDIFF_MAX)/sizeof(T)/cols)
+        throw invalid_argument("rolling history is too large or empty");
+      return vmav<T,2>({nframes,cols}, UNINITIALIZED);
+      }
+
+    template<typename T> vmav<T,2> make_scratch(size_t cols) const
+      {
+      const auto rows=(shift<nframes && nframes%shift) ? shift : 0;
+      return vmav<T,2>({rows,cols}, UNINITIALIZED);
+      }
+
+  public:
+    size_t context_samples() const { return samples; }
+    void reset()
+      {
+      Mutation guard(busy);
+      discard();
+      }
+  };
+
+template<typename T> static cmav<T,1> rolling_window(const CNpArr &arr)
+  {
+  auto w=to_cmav<T,1>(arr, "window");
+  if (reinterpret_cast<uintptr_t>(w.data())%alignof(T))
+    throw invalid_argument("window must be aligned");
+  return w;
+  }
+
+class PyRollingLogMel : public RollingContext
+  {
+  private:
+    template<typename T> struct State
+      {
+      vmav<T,1> window;
+      PowerFilterBank<T> bank;
+      vmav<T,2> history, scratch;
+      };
+
+    unique_ptr<State<float>> single;
+    unique_ptr<State<double>> dbl;
+    const double log_floor;
+    const optional<double> top_db;
+
+    template<typename T> auto make_state(const CNpArr &w, const CNpArr &f) const
+      {
+      if (!isPyarr<T>(f))
+        throw py::type_error("filters and window dtypes must match");
+      auto source=rolling_window<T>(w);
+      const auto n=source.size();
+      if (f.ndim()!=2 || size_t(f.shape(0))!=n/2+1 || f.shape(1)==0)
+        throw invalid_argument("filters must have one row per one-sided FFT bin and at least one band");
+      if (log_floor>numeric_limits<T>::max() || T(log_floor)<=0)
+        throw invalid_argument("log_floor must be representable in the window dtype");
+      detail_fft::window_count<T>(samples, n, hop);
+      vmav<T,1> window({n}, UNINITIALIZED);
+      for (size_t i=0; i<n; ++i) window(i)=source(i);
+      auto filters=to_cmav<T,2>(f, "filters");
+      py::gil_scoped_release release;
+      auto history=make_history<T>(filters.shape(1));
+      auto scratch=make_scratch<T>(filters.shape(1));
+      return make_unique<State<T>>(State<T>{std::move(window), PowerFilterBank<T>(filters),
+        std::move(history), std::move(scratch)});
+      }
+
+    template<typename T> py::object run(const State<T> &state, const py::object &a,
+      const py::object &out)
+      {
+      CNpArr owner;
+      const auto clip=context<T>(a, owner);
+      const auto &history=state.history;
+      const auto cols=history.shape(1);
+      const array<size_t,2> shape{nframes,cols};
+      auto output=rolling_output<T,2>(out, shape, clip.data(), clip.size()*sizeof(T));
+      {
+      py::gil_scoped_release release;
+      const auto start=advance(history, state.scratch, clip, [&](const auto &input, const auto &rows)
+        { state.bank.apply(input, state.window, hop, rows, log_floor, nthreads); });
+      const auto &dst=rolling_destination(output, shape);
+      const auto first=(nframes-start)*cols;
+      if (!top_db)
+        {
+        copy_n(history.data()+start*cols, first, dst.data());
+        copy_n(history.data(), start*cols, dst.data()+first);
+        }
+      else
+        {
+        const T peak=*max_element(history.data(), history.data()+history.size());
+        const T floor=-T(min(*top_db*(log(10.)/10.), double(numeric_limits<T>::max())));
+        auto write=[&](const T *src, T *dest, size_t length)
+          {
+          for (size_t i=0; i<length; ++i)
+            dest[i]=max(src[i]-peak, floor);
+          };
+        write(history.data()+start*cols, dst.data(), first);
+        write(history.data(), dst.data()+first, start*cols);
+        }
+      }
+      return std::move(output->first);
+      }
+
+  public:
+    PyRollingLogMel(const CNpArr &window, size_t hop, const CNpArr &filters,
+      size_t nframes, size_t shift, double log_floor_, optional<double> top_db_,
+      size_t nthreads)
+      : RollingContext(window, hop, nframes, shift, nthreads),
+        log_floor(log_floor_), top_db(top_db_)
+      {
+      if (!rolling_finite(log_floor) || log_floor<=0)
+        throw invalid_argument("log_floor must be finite and positive");
+      if (top_db && (!rolling_finite(*top_db) || *top_db<=0))
+        throw invalid_argument("top_db must be finite and positive");
+      if (isPyarr<float>(window)) single=make_state<float>(window, filters);
+      else dbl=make_state<double>(window, filters);
+      }
+
+    py::object update(const py::object &a, const py::object &out)
+      { return transaction([&] { return single ? run(*single,a,out) : run(*dbl,a,out); }); }
+  };
+
+class PyRollingWelch : public RollingContext
+  {
+  private:
+    const bool single;
+    vmav<double,1> window;
+    vmav<double,2> history, scratch;
+
+    template<typename T> void normalize(const CNpArr &arr, double fs)
+      {
+      auto w=rolling_window<T>(arr);
+      window.assign(vmav<double,1>({w.size()}, UNINITIALIZED));
+      double peak=0;
+      for (size_t i=0; i<w.size(); ++i)
+        {
+        const double x=w(i);
+        if (!rolling_finite(x))
+          throw invalid_argument("window must have finite and positive energy");
+        peak=max(peak,abs(x));
+        }
+      if (peak<=0)
+        throw invalid_argument("window must have finite and positive energy");
+      double energy=0;
+      for (size_t i=0; i<w.size(); ++i)
+        {
+        const auto x=double(w(i))/peak;
+        window(i)=x;
+        energy+=x*x;
+        }
+      const auto scale=1./sqrt(energy)/sqrt(double(nframes))/sqrt(fs);
+      for (size_t i=0; i<w.size(); ++i)
+        window(i)*=scale;
+      }
+
+    template<typename T> py::object run(const py::object &a, const py::object &out)
+      {
+      CNpArr owner;
+      const auto clip=context<T>(a, owner);
+      const auto bins=history.shape(1);
+      const array<size_t,1> shape{bins};
+      auto output=rolling_output<double,1>(out, shape, clip.data(), clip.size()*sizeof(T));
+      {
+      py::gil_scoped_release release;
+      advance(history, scratch, clip, [&](const auto &input, const auto &rows)
+        {
+        if constexpr (is_same_v<T,double>)
+          DUCC0_NAMESPACE::windowed_spectrum<double>(input, window, hop, rows, true, nthreads);
+        else
+          {
+          vmav<double,1> converted({input.size()}, UNINITIALIZED);
+          copy_n(input.data(), input.size(), converted.data());
+          DUCC0_NAMESPACE::windowed_spectrum<double>(converted, window, hop, rows, true, nthreads);
+          }
+        });
+      const auto &dst=rolling_destination(output, shape);
+      fill_n(dst.data(), bins, 0.);
+      // Summing current rows avoids cancellation when a loud frame expires.
+      for (size_t i=0; i<nframes; ++i)
+        for (size_t k=0; k<bins; ++k)
+          dst(k)+=history(i,k);
+      for (size_t k=1; k<=(window.size()-1)/2; ++k)
+        dst(k)*=2.;
+      }
+      return std::move(output->first);
+      }
+
+  public:
+    PyRollingWelch(const CNpArr &w, size_t hop, double fs,
+      size_t nframes, size_t shift, size_t nthreads)
+      : RollingContext(w, hop, nframes, shift, nthreads), single(isPyarr<float>(w))
+      {
+      if (!rolling_finite(fs) || fs<=0)
+        throw invalid_argument("fs must be finite and positive");
+      if (samples>size_t(PTRDIFF_MAX)/sizeof(double))
+        throw invalid_argument("rolling context is too large");
+      const auto bins=size_t(w.shape(0))/2+1;
+      history.assign(make_history<double>(bins));
+      scratch.assign(make_scratch<double>(bins));
+      if (single) normalize<float>(w, fs);
+      else normalize<double>(w, fs);
+      }
+
+    py::object update(const py::object &a, const py::object &out)
+      { return transaction([&] { return single ? run<float>(a,out) : run<double>(a,out); }); }
   };
 
 template<typename T> static NpArr welch_density_internal(const CNpArr &in,
@@ -1153,6 +1540,57 @@ void add_fft(py::module_ &msup)
     .def(py::init<const CNpArr &>(), "filters"_a)
     .def("apply", &PyPowerFilterBank::apply, power_filter_apply_DS, "a"_a,
       "window"_a, "hop"_a, "log_floor"_a=0., "out"_a=None, "nthreads"_a=1);
+  auto bind_rolling=[](auto &cls, auto *type)
+    {
+    using T=remove_pointer_t<decltype(type)>;
+#ifdef DUCC0_USE_NANOBIND
+    cls.def_prop_ro("context_samples", [](const T &self) { return self.context_samples(); },
+#else
+    cls.def_property_readonly("context_samples", [](const T &self) { return self.context_samples(); },
+#endif
+      "Number of samples required for each update.");
+    cls.def("reset", [](T &self) { self.reset(); },
+        "Discard history so the next update computes a full context.")
+      .def("update", &T::update, R"""(Compute features for one complete context.
+
+Supply a contiguous one-dimensional array of context_samples samples with the
+window's dtype. Each successive context begins shift * hop samples after the
+previous one, with identical samples where the contexts overlap. After a seek,
+dropped samples or a new recording, call reset before updating again. The
+first update after a reset or a failed update computes the entire context.
+Call update and reset serially. nthreads=0 uses the system default.
+
+With out omitted, return an independent array. A supplied out must be
+writable, C-contiguous, of the result shape and dtype, and disjoint from a.
+)""", "a"_a.none(), py::kw_only(), "out"_a=py::none());
+    };
+  auto rolling_logmel=py::class_<PyRollingLogMel>(m, "RollingLogMel",
+    R"""(Compute chronological logmel features for fixed contexts.
+
+The output has shape (nframes, filters.shape[1]) and the dtype of the
+window. Supply filters with one row per one-sided FFT bin and the same dtype
+as the float32 or float64 window. Window and filters are copied.
+
+By default, return natural logarithms of band powers floored at log_floor.
+With finite positive top_db, subtract the current context maximum and
+clamp the result at -top_db * log(10) / 10.
+)""");
+  rolling_logmel.def(
+    py::init<const CNpArr &, size_t, const CNpArr &, size_t, size_t,
+      double, optional<double>, size_t>(),
+    "window"_a, "hop"_a, "filters"_a, "nframes"_a, "shift"_a, py::kw_only(),
+    "log_floor"_a=1e-10, "top_db"_a=None, "nthreads"_a=1);
+  bind_rolling(rolling_logmel, static_cast<PyRollingLogMel *>(nullptr));
+
+  auto rolling_welch=py::class_<PyRollingWelch>(m, "RollingWelch",
+    R"""(Compute one-sided Welch density for fixed contexts without detrending.
+
+The float32 or float64 window is copied. The result is a float64 vector
+of window.size // 2 + 1 bins. fs is the positive sample rate.
+)""");
+  rolling_welch.def(py::init<const CNpArr &, size_t, double, size_t, size_t, size_t>(),
+    "window"_a, "hop"_a, "fs"_a, "nframes"_a, "shift"_a, py::kw_only(), "nthreads"_a=1);
+  bind_rolling(rolling_welch, static_cast<PyRollingWelch *>(nullptr));
   m.def("welch_density", welch_density, welch_density_DS,
     "a"_a, "window"_a, "hop"_a, "fs"_a, "detrend"_a=false,
     "out"_a=None, "nthreads"_a=1);
