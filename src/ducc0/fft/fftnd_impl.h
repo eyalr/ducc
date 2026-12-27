@@ -1512,14 +1512,14 @@ template<typename T, size_t N, size_t M> void check_window_storage(
     "output overlaps input");
   }
 
-// The build may use -ffast-math, so test the exponent of scalar parameters
-// directly on IEEE binary64 platforms.
 inline bool finite_spectral_parameter(double x)
   {
   if constexpr (sizeof(double)==sizeof(uint64_t) && numeric_limits<double>::is_iec559)
     {
-    uint64_t bits;
-    memcpy(&bits, &x, sizeof(bits));
+    uint64_t bits; memcpy(&bits, &x, sizeof(bits));
+#if defined(__clang__) && defined(__FAST_MATH__)
+    const volatile uint64_t raw_bits=bits; bits=raw_bits; // Keep Clang from folding the exponent test.
+#endif
     return ((bits>>52)&0x7ff)!=0x7ff;
     }
   else return abs(x)<=numeric_limits<double>::max();
