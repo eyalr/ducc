@@ -1599,6 +1599,84 @@ template<typename T> DUCC0_NOINLINE void c2r_planes(const cfmav<complex<T>> &in,
     }
   }
 
+// Finish each transform in one worker's scratch before moving to the next
+// independent block of the leading dimensions.
+template<typename T> DUCC0_NOINLINE void c2r_blocks(const cfmav<complex<T>> &in,
+  const vfmav<T> &out, const shape_t &axes, bool forward, T fct, size_t nworkers)
+  {
+  using C = Cmplx<T>;
+  const size_t first=in.ndim()-axes.size();
+  const size_t real_axis=axes.back()-first;
+  if (nworkers==1 && axes.size()==2 && real_axis==1)
+    {
+    const size_t nblocks=in.size()/in.shape(first)/in.shape(first+1);
+    return c2r_planes(cfmav<complex<T>>(in.data(), {nblocks, in.shape(first), in.shape(first+1)}),
+      vfmav<T>(out.data(), {nblocks, out.shape(first), out.shape(first+1)}), forward, fct);
+    }
+  const fmav_info src_info(shape_t(in.shape().begin()+first, in.shape().end()));
+  const fmav_info dst_info(shape_t(out.shape().begin()+first, out.shape().end()));
+  const size_t nblocks=in.size()/src_info.size();
+  shape_t complex_axes;
+  complex_axes.reserve(axes.size()-1);
+  for (size_t i=0; i+1<axes.size(); ++i) complex_axes.push_back(axes[i]-first);
+  const auto *src=reinterpret_cast<const C *>(in.data());
+  auto *dst=out.data();
+  shared_ptr<pocketfft_c<T>> plan, vplan;
+  if (complex_axes.size()==1)
+    {
+    const size_t len=src_info.shape(complex_axes[0]);
+    plan=get_plan<pocketfft_c<T>>(len, false);
+    vplan=get_plan<pocketfft_c<T>>(len, true);
+    }
+  if (util::trace())
+    util::trace_line("c2r: reuse one complex scratch block per worker (workers: "+to_string(nworkers)+")");
+  auto work = [&](size_t lo, size_t hi)
+    {
+    auto tmp=vfmav<C>::build_noncritical(src_info.shape(), UNINITIALIZED);
+    for (size_t i=lo; i<hi; ++i)
+      {
+      const cfmav<C> input(src+i*src_info.size(), src_info);
+      if (plan)
+        general_axis(input, tmp, complex_axes[0], *plan, *vplan, T(1), 1, ExecC2C{forward});
+      else
+        general_nd_axes<pocketfft_c<T>>(input, tmp, complex_axes, T(1), 1, ExecC2C{forward});
+      general_c2r(tmp, vfmav<T>(dst+i*dst_info.size(), dst_info), real_axis, forward, fct, 1);
+      }
+    };
+  if (nworkers==1) work(0, nblocks);
+  else execParallel(nblocks, nworkers, std::ref(work));
+  }
+
+template<typename T> size_t c2r_plane_workers(const cfmav<complex<T>> &in,
+  const vfmav<T> &out, const shape_t &axes, size_t nthreads)
+  {
+  const size_t first=in.ndim()-axes.size();
+  if (!first) return 0;
+  size_t blocksize=1;
+  for (auto ax : axes)
+    {
+    if (ax<first) return 0;
+    blocksize*=in.shape(ax);
+    }
+  constexpr size_t elbytes=sizeof(complex<T>);
+  const size_t l2_elems=cache_info().l2/elbytes;
+  const size_t nblocks=in.size()/blocksize;
+  // Amortize setup across a sizeable block and only split large batches.
+  if (nblocks<2 || blocksize<16384/elbytes || in.size()<=l2_elems
+      || !dense_arrays_disjoint(in, out)) return 0;
+  if (nthreads==1) return 1;
+  // Retain parallelism within transforms for large blocks or when assigning
+  // entire blocks would leave workers idle or unbalanced.
+  if (blocksize>2*l2_elems) return 0;
+  size_t nworkers=1;
+  for (auto ax : axes)
+    nworkers=max(nworkers, util::thread_count(nthreads, in, ax, fft1d_max_simdlen<T>, elbytes));
+  // Each worker must reuse its scratch at least once. Keep the existing
+  // within-transform schedule if this would cut parallelism by more than half.
+  const size_t capped=min(nworkers, nblocks/2);
+  return (capped>=nworkers-nworkers/2) ? capped : 0;
+  }
+
 template<typename T> DUCC0_NOINLINE void filter_axis_batched(const cfmav<T> &in,
   const vfmav<T> &out, size_t axis, const Cmplx<T> *response, T fct, size_t nthreads)
   {
@@ -1784,6 +1862,8 @@ template<typename T> DUCC0_NOINLINE void c2r(const cfmav<complex<T>> &in,
       && in.shape(0)>1 && in.size()/in.shape(0)>=16384/sizeof(complex<T>)
       && in.size()>cache_info().l2/sizeof(complex<T>) && dense_arrays_disjoint(in, out))
     return c2r_planes(in, out, forward, fct);
+  if (auto nworkers=c2r_plane_workers(in, out, axes, nthreads))
+    return c2r_blocks(in, out, axes, forward, fct, nworkers);
   auto atmp(vfmav<complex<T>>::build_noncritical(in.shape(), PAGE_IN(nthreads)));
   auto newaxes = shape_t{axes.begin(), --axes.end()};
   c2c(in, atmp, newaxes, forward, T(1), nthreads);

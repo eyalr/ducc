@@ -716,24 +716,31 @@ def test_c2r_strided_spectrum(dtype, length, reversed_input):
     np.testing.assert_array_equal(src, original)
 
 
-@pmp("dtype,length", [(np.float32, 1025), (np.float64, 1024)])
-def test_c2r_dense_planes(dtype, length):
+@pmp("dtype", (np.float32, np.float64))
+@pmp("shape,rank,nthreads", (
+    ((17, 127, 1025), 2, 1),
+    ((7, 11, 63, 512), 2, 2),
+    ((17, 3, 61, 129), 3, 4),
+    ((17, 3, 5, 31, 64), 4, 4),
+    ((17, 3, 5, 31, 65), 4, 0),
+))
+def test_c2r_dense_planes(dtype, shape, rank, nthreads):
     rng = np.random.default_rng(291)
-    batch, rows = 17, 127
-    shape, axes = (batch, rows, length // 2 + 1), (1, 2)
-    spectrum = np.empty(shape, dtype=ctype[dtype])
-    spectrum.real = rng.standard_normal(shape)
-    spectrum.imag = rng.standard_normal(shape)
+    length = shape[-1]
+    axes = tuple(range(len(shape) - rank, len(shape)))
+    spectrum = np.empty((*shape[:-1], length // 2 + 1), dtype=ctype[dtype])
+    spectrum.real = rng.standard_normal(spectrum.shape)
+    spectrum.imag = rng.standard_normal(spectrum.shape)
     original = spectrum.astype(np.complex128)
     spectrum.flags.writeable = False
-    storage = np.full((batch + 2, rows, length), 59, dtype=dtype)
+    storage = np.full((shape[0] + 2, *shape[1:]), 59, dtype=dtype)
     out = storage[1:-1]
 
     for forward, inorm, norm in ((True, 1, "ortho"), (False, 2, "backward")):
         reference = original.conj() if forward else original
-        expected = np.fft.irfftn(reference, s=(rows, length), axes=axes, norm=norm)
+        expected = np.fft.irfftn(reference, s=shape[-rank:], axes=axes, norm=norm)
         assert fft.c2r(spectrum, axes=axes, lastsize=length, forward=forward,
-                       inorm=inorm, out=out, nthreads=1) is out
+                       inorm=inorm, out=out, nthreads=nthreads) is out
         _assert_close(out, expected, 10 * tol[dtype])
         np.testing.assert_array_equal(storage[[0, -1]], 59)
     np.testing.assert_array_equal(spectrum, original)
