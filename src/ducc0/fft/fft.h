@@ -455,6 +455,16 @@ template<typename Tfs> class pocketfft_c
         for (size_t i=0; i<N; ++i) res[i]*=fct;
       return res;
       }
+    template<typename Tfd> DUCC0_NOINLINE Cmplx<Tfd> *exec_filter(Cmplx<Tfd> *line,
+      Cmplx<Tfd> *work, const Cmplx<Tfs> *response) const
+      {
+      auto copy = work+skew(line, work);
+      auto scratch = copy+N*plan->needs_copy();
+      auto res = plan->exec(line, copy, scratch, true, nthreads);
+      for (size_t i=0; i<N; ++i) res[i] *= response[i];
+      // Reuse the same skewed buffer pair, keeping scratch separate.
+      return plan->exec(res, res==line ? copy : line, scratch, false, nthreads);
+      }
     template<typename Tfd> DUCC0_NOINLINE void exec_copyback(Cmplx<Tfd> *in, Cmplx<Tfd> *buf,
       Tfs fct, bool fwd) const
       {
@@ -569,6 +579,13 @@ template<typename Tfs> class pocketfft_r
       if (i<N) out[i] = in[ii].r*fct;
       scratch_space<Tfs> buf(bufsize());
       exec_copyback(out, buf.data(), Tfs(1), false);
+      }
+    template<typename Tfd> Tfd *exec_inverse_from(Tfd *res,
+      Tfd *line, Tfd *work) const
+      {
+      // A forward result outside line occupies the copy buffer at work.
+      if (res==line) return exec(line, work, Tfs(1), false);
+      return plan->exec(res, line, work+N, false, nthreads);
       }
     template<typename Tfd> DUCC0_NOINLINE Tfd *exec_filter_packed(Tfd *line, Tfd *work,
       const Cmplx<Tfs> *response, Tfs fct) const

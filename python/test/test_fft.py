@@ -437,6 +437,41 @@ def test_convolve_axis_zero_sized_output():
     assert resc.shape == (10, 0)
 
 
+@pmp("dtype", (np.float32, np.float64, np.complex64, np.complex128))
+@pmp("lengths", ((32, 35), (35, 32), (31, 36), (36, 31)))
+def test_convolve_axis_strided_resize(dtype, lengths):
+    n_in, n_out = lengths
+    frequency = min(lengths) // 2
+    scales = np.arange(1, 20, dtype=dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        scales *= 1 + 2j
+    signal = np.cos(2 * np.pi * (frequency * np.arange(n_in) % n_in) / n_in)
+    a = np.ascontiguousarray(scales[:, None] * signal, dtype=dtype).T[:, ::-1]
+    kernel = np.zeros(n_in, dtype=dtype)
+    kernel[0] = 1
+    storage = np.full((n_out, 2 * scales.size), np.nan, dtype=dtype)
+    out = storage[::-1, ::2]
+
+    assert fft.convolve_axis(a, out, 0, kernel, nthreads=2) is out
+    expected = np.cos(2 * np.pi * (frequency * np.arange(n_out) % n_out) / n_out)
+    _assert_close(out, expected[:, None] * scales[::-1], tol[out.real.dtype.type])
+    assert np.isnan(storage[:, 1::2]).all()
+
+
+@pmp("dtype", (np.float64, np.complex128))
+def test_convolve_axis_inplace_kernel_alias(dtype):
+    rng = np.random.default_rng(43)
+    a = rng.standard_normal((19, 31)).astype(dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        a += 1j * rng.standard_normal(a.shape)
+    original = a.copy()
+    expected = sum(weight * np.roll(original, i, axis=1)
+                   for i, weight in enumerate(original[0]))
+
+    assert fft.convolve_axis(a, a, 1, a[0], nthreads=2) is a
+    _assert_close(a, expected, tol[a.real.dtype.type])
+
+
 @pmp("dtype", (np.float32, np.float64))
 @pmp("shape", ((255,), (3, 7, 256), (5, 512)))
 def test_filter_axis(dtype, shape):

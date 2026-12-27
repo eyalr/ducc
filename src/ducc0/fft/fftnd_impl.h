@@ -1818,21 +1818,25 @@ template<typename Tplan, typename T0, typename T, typename Exec>
   size_t l_in=in.shape(axis), l_out=out.shape(axis);
   MR_assert(kernel.size()==l_in, "bad kernel size");
   auto plan1 = get_plan<Tplan>(l_in, in.ndim()==1);
-  auto plan2 = get_plan<Tplan>(l_out, in.ndim()==1);
-  size_t bufsz = max(plan1->bufsize(), plan2->bufsize());
+  auto plan2 = l_in==l_out ? shared_ptr<Tplan>() : get_plan<Tplan>(l_out, in.ndim()==1);
+  const auto &outplan = plan2 ? *plan2 : *plan1;
+  size_t bufsz = plan1->bufsize();
+  if (plan2) bufsz = max(bufsz, plan2->bufsize());
+  const size_t datasz = (is_same_v<T,T0> || l_in==l_out) ? max(l_in, l_out) : l_in+l_out;
 
   vmav<T,1> fkernel({kernel.shape(0)}, UNINITIALIZED);
   for (size_t i=0; i<kernel.shape(0); ++i)
     fkernel(i) = kernel(i);
   plan1->exec(fkernel.data(), T0(1)/T0(l_in), true);
+  const T *response = fkernel.data();
 
   auto work = [&](Scheduler &sched) {
       constexpr auto vlen = fft1d_max_simdlen<T0>;
-      TmpStorage<T,T0> storage(in.size()/l_in, l_in+l_out, bufsz, 1, false);
+      TmpStorage<T,T0> storage(in.size()/l_in, datasz, bufsz, 1, false);
       // not multi_iter<vlen>: MSVC C++17 bug with constexpr locals in nested lambdas
       multi_iter<fft1d_max_simdlen<T0>> it(in, out, axis, sched.num_threads(), sched.thread_num());
       walk_lines(it, storage, vlen, vlen, [&](auto &st, auto)
-        { exec(it, in, out, st, *plan1, *plan2, fkernel); });
+        { exec(it, in, out, st, *plan1, outplan, response); });
     };
   execParallel(util::thread_count(nthreads, in, axis, fft1d_max_simdlen<T0>, sizeof(T)), std::ref(work));
   }
@@ -1842,7 +1846,7 @@ struct [[maybe_unused]] ExecConv1R
   template <typename T0, typename Tstorage, typename Titer> void operator() (
     const Titer &it, const cfmav<T0> &in, const vfmav<T0> &out,
     Tstorage &storage, const pocketfft_r<T0> &plan1, const pocketfft_r<T0> &plan2,
-    const cmav<T0,1> &fkernel) const
+    const T0 * DUCC0_RESTRICT fkernel) const
     {
     using T = typename Tstorage::datatype;
     size_t l_in = plan1.length(),
@@ -1850,35 +1854,39 @@ struct [[maybe_unused]] ExecConv1R
            l_min = std::min(l_in, l_out);
     T *buf1=storage.transformBuf(), *buf2=storage.dataBuf();
     copy_input(it, in, buf2);
-    plan1.exec_copyback(buf2, buf1, T0(1), true);
-    auto res = buf2;
-    {
-    res[0] *= fkernel(0);
-    size_t i;
-    for (i=1; 2*i<l_min; ++i)
+    auto src = plan1.exec(buf2, buf1, T0(1), true);
+    auto dst = l_in==l_out ? src : buf2;
+    dst[0] = src[0]*fkernel[0];
+    size_t i=1;
+    for (; 2*i<l_min; ++i)
       {
-      Cmplx<T> t1(res[2*i-1], res[2*i]);
-      Cmplx<T0> t2(fkernel(2*i-1), fkernel(2*i));
+      Cmplx<T> t1(src[2*i-1], src[2*i]);
+      Cmplx<T0> t2(fkernel[2*i-1], fkernel[2*i]);
       auto t3 = t1*t2;
-      res[2*i-1] = t3.r;
-      res[2*i] = t3.i;
+      dst[2*i-1] = t3.r;
+      dst[2*i] = t3.i;
       }
     if (2*i==l_min)
       {
       if (l_min<l_out) // padding
-        res[2*i-1] *= fkernel(2*i-1)*T0(0.5);
+        dst[2*i-1] = src[2*i-1]*(fkernel[2*i-1]*T0(0.5));
       else if (l_min<l_in) // truncation
         {
-        Cmplx<T> t1(res[2*i-1], res[2*i]);
-        Cmplx<T0> t2(fkernel(2*i-1), fkernel(2*i));
-        res[2*i-1] = (t1*t2).r*T0(2);
+        Cmplx<T> t1(src[2*i-1], src[2*i]);
+        Cmplx<T0> t2(fkernel[2*i-1], fkernel[2*i]);
+        dst[2*i-1] = (t1*t2).r*T0(2);
         }
       else
-        res[2*i-1] *= fkernel(2*i-1);
+        dst[2*i-1] = src[2*i-1]*fkernel[2*i-1];
       }
-    }
-    for (size_t i=l_in; i<l_out; ++i) res[i] = T(0);
-    res = plan2.exec(res, buf1, T0(1), false);
+    if (l_in==l_out)
+      {
+      auto res = plan1.exec_inverse_from(src, buf2, buf1);
+      copy_output(it, res, out);
+      return;
+      }
+    for (size_t i=l_in; i<l_out; ++i) buf2[i] = T(0);
+    auto res = plan2.exec(buf2, buf1, T0(1), false);
     copy_output(it, res, out);
     }
   };
@@ -1887,7 +1895,7 @@ struct [[maybe_unused]] ExecConv1C
   template <typename T0, typename Tstorage, typename Titer> void operator() (
     const Titer &it, const cfmav<Cmplx<T0>> &in, const vfmav<Cmplx<T0>> &out,
     Tstorage &storage, const pocketfft_c<T0> &plan1, const pocketfft_c<T0> &plan2,
-    const cmav<Cmplx<T0>,1> &fkernel) const
+    const Cmplx<T0> * DUCC0_RESTRICT fkernel) const
     {
     using T = typename Tstorage::datatype;
     size_t l_in = plan1.length(),
@@ -1895,24 +1903,28 @@ struct [[maybe_unused]] ExecConv1C
            l_min = std::min(l_in, l_out);
     T *buf1=storage.transformBuf(), *buf2=storage.dataBuf();
     copy_input(it, in, buf2);
+    if (l_in==l_out)
+      {
+      auto res = plan1.exec_filter(buf2, buf1, fkernel);
+      copy_output(it, res, out);
+      return;
+      }
     auto res = plan1.exec(buf2, buf1, T0(1), true);
     auto res2 = buf2+l_in;
     {
-    res2[0] = res[0]*fkernel(0);
+    res2[0] = res[0]*fkernel[0];
     size_t i;
     for (i=1; 2*i<l_min; ++i)
       {
-      res2[i] = res[i]*fkernel(i);
-      res2[l_out-i] = res[l_in-i]*fkernel(l_in-i);
+      res2[i] = res[i]*fkernel[i];
+      res2[l_out-i] = res[l_in-i]*fkernel[l_in-i];
       }
     if (2*i==l_min)
       {
       if (l_min<l_out) // padding
-        res2[l_out-i] = res2[i] = res[i]*fkernel(i)*T0(.5);
-      else if (l_min<l_in) // truncation
-        res2[i] = res[i]*fkernel(i) + res[l_in-i]*fkernel(l_in-i);
-      else
-        res2[i] = res[i]*fkernel(i);
+        res2[l_out-i] = res2[i] = res[i]*fkernel[i]*T0(.5);
+      else // truncation
+        res2[i] = res[i]*fkernel[i] + res[l_in-i]*fkernel[l_in-i];
       ++i;
       }
     for (; 2*i<=l_out; ++i)
