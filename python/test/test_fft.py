@@ -509,6 +509,31 @@ def test_multi_iter_bug():
     fft.c2c(a[::2],axes=(0,),nthreads=8)
 
 
+@pmp("dtype", dtypes)
+@pmp("n", [256, 400, 1024])
+@pmp("inorm", [0, 1, 2])
+def test_real_contiguous_rows(dtype, n, inorm):
+    rng = np.random.default_rng(69)
+    x = rng.standard_normal((9, n)).astype(dtype)
+    for forward in (True, False):
+        # Padded rows in reverse order, with the real and complex views
+        # sharing storage as they do in an in-place transform.
+        buf = np.full((9, n//2+3), 37+19j, dtype=ctype[dtype])[::-1]
+        spec = buf[:, :n//2+1]
+        real = buf.view(dtype)[:, :n]
+        real[:] = x
+        ref = np.fft.rfft(x.astype(np.float64), axis=1,
+                          norm=("backward", "ortho", "forward")[inorm])
+        if not forward:
+            ref = ref.conj()
+        fft.r2c(real, axes=(1,), out=spec, forward=forward, inorm=inorm)
+        _assert_close(spec, ref, max(8*tol[dtype], 1e-14))
+        fft.c2r(spec, axes=(1,), out=real, forward=not forward,
+                inorm=2-inorm, lastsize=n)
+        _assert_close(real, x, 8*tol[dtype])
+        np.testing.assert_array_equal(buf[:, n//2+1:], 37+19j)
+
+
 @pmp("shp", shapes2D+shapes3D)
 def test_inplace_r2c_c2r(shp):
     shpc = list(shp)

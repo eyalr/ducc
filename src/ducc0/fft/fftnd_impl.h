@@ -1263,6 +1263,27 @@ template<bool r2c, typename T, typename Tin, typename Tout> DUCC0_NOINLINE void 
       util::trace_line("  lines: "+((n_simul==1) ? string("one at a time") : "SIMD over "
         +to_string(n_simul))+", "+to_string(n_bunch)+" per bunch, "
         +to_string(sched.num_threads())+" threads");
+    // A rowwise plan handles the interleaved complex layout directly.
+    // Use this for cache-sized batches. Streaming large arrays through
+    // the direct kernel can cost more than packing. Require enough lines
+    // and SIMD width to cover the direct kernel's scratch padding.
+    if ((len>=256) && (len<=8192) && (vlen*sizeof(T)>=32)
+        && (in.size()/in.shape(axis)>=8) && (in.size()<=cache_info().l2/sizeof(Tin))
+        && splan->rowwise()
+        && (in.stride(axis)==1) && (out.stride(axis)==1))
+      {
+      scratch_base::scoped_cache cache;
+      multi_iter<64> it(in, out, axis, sched.num_threads(), sched.thread_num());
+      while (it.remaining())
+        {
+        it.advance(1);
+        auto src = &in.raw(it.iofs(0));
+        auto dst = &out.raw(it.oofs(0));
+        if constexpr (r2c) splan->exec_r2c(src, dst, fct, forward);
+        else splan->exec_c2r(src, dst, fct, forward);
+        }
+      return;
+      }
     TmpStorage<T,T> storage(in.size()/in.shape(axis), blen, max(plan->bufsize(), splan->bufsize()),
       (n_bunch+vlen-1)/vlen, false);
     multi_iter<64> it(in, out, axis, sched.num_threads(), sched.thread_num());
