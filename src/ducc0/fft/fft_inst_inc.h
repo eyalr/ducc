@@ -89,6 +89,9 @@ template void r2r_genuine_hartley(const cfmav<T> &in,
   const vfmav<T> &out, const shape_t &axes, T fct, size_t nthreads);
 template void r2r_genuine_fht(const cfmav<T> &in,
   const vfmav<T> &out, const shape_t &axes, T fct, size_t nthreads);
+template class PowerFilterBank<T>;
+template void welch_density(const cmav<T,1> &in, const cmav<T,1> &window,
+  size_t hop, double fs, const vmav<T,1> &out, bool detrend, size_t nthreads);
 template void windowed_spectrum(const cmav<T,1> &in, const cmav<T,1> &window,
   size_t hop, const vmav<T,2> &out, bool power, size_t nthreads);
 template void convolve_axis(const cfmav<T> &in,

@@ -1155,6 +1155,35 @@ template<typename T> DUCC0_NOINLINE void windowed_spectrum(const cmav<T,1> &in,
   const cmav<T,1> &window, size_t hop, const vmav<T,2> &out, bool power=false,
   size_t nthreads=1);
 
+/// A reusable copy of a nonnegative (frequency, band) power filter bank.
+/** For example, use triangular mel filters with n/2+1 frequencies.
+ *  apply() returns one row per complete frame, with no normalization or
+ *  doubling. A positive log_floor requests log(max(energy, log_floor)).
+ *  Output must be contiguous and disjoint from the input and window. */
+template<typename T> class PowerFilterBank
+  {
+  private:
+    struct Band { size_t first, end; };
+    size_t bins;
+    vector<Band> ranges;
+    vector<T> weights;
+
+  public:
+    explicit PowerFilterBank(const cmav<T,2> &filters);
+    size_t nbins() const { return bins; }
+    size_t nbands() const { return ranges.size(); }
+    void apply(const cmav<T,1> &in, const cmav<T,1> &window, size_t hop,
+      const vmav<T,2> &out, double log_floor=0., size_t nthreads=1) const;
+  };
+
+/// One-sided mean Welch density, normalized by fs and window energy.
+/** Average complete frames at the specified hop. Optionally subtract each
+ *  frame mean before windowing. out has n/2+1 entries and must be contiguous
+ *  and disjoint from both inputs. At least one complete frame is required. */
+template<typename T> DUCC0_NOINLINE void welch_density(const cmav<T,1> &in,
+  const cmav<T,1> &window, size_t hop, double fs, const vmav<T,1> &out,
+  bool detrend=false, size_t nthreads=1);
+
 /// Convolution and zero-padding/truncation along one axis
 /** This performs a circular convolution with the kernel \a kernel on axis
  *  \a axis of \a in, applies the necessary zero-padding/truncation on this
@@ -1271,6 +1300,8 @@ using detail_fft::r2r_separable_fht;
 using detail_fft::r2r_genuine_fht;
 using detail_fft::dct;
 using detail_fft::dst;
+using detail_fft::PowerFilterBank;
+using detail_fft::welch_density;
 using detail_fft::windowed_spectrum;
 using detail_fft::convolve_axis;
 

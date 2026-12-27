@@ -57,6 +57,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define DUCC0_FFTND_IMPL_H
 
 #include <cmath>
+#include <cstring>
+#include <limits>
+#include <type_traits>
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
@@ -1485,6 +1488,212 @@ template<typename T> DUCC0_NOINLINE void dst(const cfmav<T> &in, const vfmav<T> 
     general_nd<T_dcst4<T>>(in, out, axes, fct, nthreads, exec);
   else
     general_nd<T_dcst23<T>>(in, out, axes, fct, nthreads, exec);
+  }
+
+namespace {
+
+// Check spans before any worker starts writing, including negative strides.
+template<typename T, size_t M> void check_window_storage(
+  const cmav<T,1> &a, const vmav<T,M> &out)
+  {
+  auto dst = reinterpret_cast<uintptr_t>(out.data());
+  MR_assert(out.contiguous(), "out must be C-contiguous");
+  MR_assert((dst%alignof(T)==0) && (reinterpret_cast<uintptr_t>(a.data())%alignof(T)==0),
+    "unaligned array");
+  ptrdiff_t first=0, last=ptrdiff_t(a.size()-1)*a.stride(0);
+  if (last<0) swap(first,last);
+  MR_assert((reinterpret_cast<uintptr_t>(a.data()+last)+sizeof(T)<=dst)
+         || (dst+out.size()*sizeof(T)<=reinterpret_cast<uintptr_t>(a.data()+first)),
+    "output overlaps input");
+  }
+
+// The build may use -ffast-math, so test the exponent of scalar parameters
+// directly on IEEE binary64 platforms.
+inline bool finite_spectral_parameter(double x)
+  {
+  if constexpr (sizeof(double)==sizeof(uint64_t) && numeric_limits<double>::is_iec559)
+    {
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    return ((bits>>52)&0x7ff)!=0x7ff;
+    }
+  else return abs(x)<=numeric_limits<double>::max();
+  }
+
+template<typename T> using power_acc_t = conditional_t<is_same_v<T,float>,double,T>;
+
+// Each worker consumes a single frame at a time, except when grouping
+// odd-length transforms in SIMD lanes. Neither path stores a full clip.
+template<bool need_power, typename T, typename Consume> void reduce_windowed(const cmav<T,1> &in,
+  const cmav<T,1> &window, size_t hop, size_t count, size_t nt, bool detrend,
+  const Consume &consume)
+  {
+  const auto n=window.size();
+  auto plan=get_plan<pocketfft_r<T>>(n, true);
+  execParallel(count, nt, [&](size_t tid, size_t lo, size_t hi)
+    {
+    const size_t bins=n/2+1;
+    constexpr auto vl=fft1d_max_simdlen<T>;
+    if constexpr ((vl>1) && simd_exists<T,vl>)
+      if (!detrend && (n>1) && (n&1) && (hi-lo>=vl) && (in.stride(0)==1)
+          && (n<=cache_info().l2/sizeof(T)/vl))
+        {
+        // Reuse the same vector plan and lane order as windowed_spectrum.
+        auto rows=min(hi-lo, size_t(4*vl));
+        aligned_array<T> block(rows*bins);
+        for (size_t j=lo; j<hi; j+=rows)
+          {
+          auto m=min(rows, hi-j);
+          cmav<T,1> clip(in.data()+j*hop, {(m-1)*hop+n});
+          vmav<T,2> p(block.data(), {m,bins});
+          windowed_spectrum(clip, window, hop, p, true, 1);
+          for (size_t r=0; r<m; ++r) consume(tid, j+r, block.data()+r*bins, false);
+          }
+        return;
+        }
+    aligned_array<T> buf(n+plan->bufsize()+4096/sizeof(T)+(need_power ? bins : 0));
+    T *frame=buf.data(), *tmp=frame+n+skew(frame, frame+n);
+    const auto si=in.stride(0), sw=window.stride(0);
+    for (size_t j=lo; j<hi; ++j)
+      {
+      auto src=in.data()+ptrdiff_t(j*hop)*si;
+      if (detrend)
+        {
+        power_acc_t<T> sum=0;
+        for (size_t k=0; k<n; ++k) sum+=src[ptrdiff_t(k)*si];
+        auto mean=T(sum/power_acc_t<T>(n));
+        for (size_t k=0; k<n; ++k)
+          frame[k]=(src[ptrdiff_t(k)*si]-mean)*window.data()[ptrdiff_t(k)*sw];
+        }
+      else if ((si==1) && (sw==1))
+        for (size_t k=0; k<n; ++k) frame[k]=src[k]*window.data()[k];
+      else
+        for (size_t k=0; k<n; ++k)
+          frame[k]=src[ptrdiff_t(k)*si]*window.data()[ptrdiff_t(k)*sw];
+      const T *v=plan->exec(frame, tmp, T(1), true);
+      if constexpr (need_power)
+        {
+        auto p=tmp+plan->bufsize();
+        p[0]=v[0]*v[0];
+        for (size_t k=1; k<=(n-1)/2; ++k)
+          p[k]=v[2*k-1]*v[2*k-1]+v[2*k]*v[2*k];
+        if ((n&1)==0) p[n/2]=v[n-1]*v[n-1];
+        consume(tid, j, p, false);
+        }
+      else
+        consume(tid, j, v, true);
+      }
+    });
+  }
+
+}
+
+template<typename T> PowerFilterBank<T>::PowerFilterBank(const cmav<T,2> &filters)
+  : bins(filters.shape(0))
+  {
+  const auto bands=filters.shape(1);
+  MR_assert(bins>0 && bands>0, "bad filter shape");
+  MR_assert(bins<=size_t(PTRDIFF_MAX)/sizeof(T)/bands, "filter bank too large");
+  MR_assert(reinterpret_cast<uintptr_t>(filters.data())%alignof(T)==0, "unaligned filters");
+
+  // Mel filters usually touch only a short, contiguous range of bins.
+  // Trim just the zero ends, so arbitrary nonnegative weights still work.
+  ranges.resize(bands, Band{bins,0});
+  for (size_t k=0; k<bins; ++k)
+    for (size_t b=0; b<bands; ++b)
+      {
+      const T weight=filters(k,b);
+      MR_assert(finite_spectral_parameter(double(weight)) && weight>=T(0),
+        "invalid filter weight");
+      if (weight!=T(0))
+        {
+        ranges[b].first=min(ranges[b].first,k);
+        ranges[b].end=k+1;
+        }
+      }
+  size_t total=0;
+  for (auto &r: ranges)
+    {
+    if (r.end==0) r.first=0;
+    total+=r.end-r.first;
+    }
+  weights.resize(total);
+  size_t i=0;
+  for (size_t b=0; b<bands; ++b)
+    for (size_t k=ranges[b].first; k<ranges[b].end; ++k)
+      weights[i++]=filters(k,b);
+  }
+
+template<typename T> void PowerFilterBank<T>::apply(const cmav<T,1> &in,
+  const cmav<T,1> &window, size_t hop, const vmav<T,2> &out, double log_floor,
+  size_t nthreads) const
+  {
+  const auto n=window.size(), bands=nbands();
+  const auto count=window_count<T>(in.size(), n, hop);
+  MR_assert(bins==n/2+1, "bad filter shape");
+  MR_assert(count<=size_t(PTRDIFF_MAX)/sizeof(T)/bands, "output too large");
+  MR_assert(out.shape(0)==count && out.shape(1)==bands, "bad output shape");
+  MR_assert(finite_spectral_parameter(log_floor) && log_floor>=0.
+    && log_floor<=numeric_limits<T>::max() && (log_floor==0. || T(log_floor)>0),
+    "bad log floor");
+  if (count==0) return;
+  check_window_storage(in, out);
+  check_window_storage(window, out);
+
+  reduce_windowed<true>(in, window, hop, count, min(count,adjust_nthreads(nthreads)), false,
+    [&](size_t, size_t j, const T *v, bool)
+      {
+      auto row=out.data()+j*bands;
+      size_t pos=0;
+      for (size_t b=0; b<bands; ++b)
+        {
+        auto r=ranges[b];
+        T sum=0;
+        for (size_t k=r.first; k<r.end; ++k) sum+=v[k]*weights[pos++];
+        row[b]=sum;
+        }
+      if (log_floor>0)
+        for (size_t b=0; b<bands; ++b) row[b]=log(max(row[b],T(log_floor)));
+      });
+  }
+
+template<typename T> DUCC0_NOINLINE void welch_density(const cmav<T,1> &in,
+  const cmav<T,1> &window, size_t hop, double fs, const vmav<T,1> &out,
+  bool detrend, size_t nthreads)
+  {
+  using A = power_acc_t<T>;
+  const auto n=window.size(), bins=n/2+1;
+  const auto count=window_count<T>(in.size(), n, hop);
+  MR_assert(count>0, "need at least one complete frame");
+  MR_assert(finite_spectral_parameter(fs) && fs>0, "bad sample rate");
+  MR_assert(out.size()==bins, "bad output shape");
+  check_window_storage(in, out);
+  check_window_storage(window, out);
+  A energy=0;
+  for (size_t k=0; k<n; ++k) energy+=A(window(k))*window(k);
+  MR_assert(energy>0, "zero window energy");
+  const auto nt=min(count,adjust_nthreads(nthreads));
+  vector<A> sums(nt*bins, A(0));
+  reduce_windowed<false>(in, window, hop, count, nt, detrend,
+    [&](size_t tid, size_t, const T *v, bool packed)
+      {
+      auto s=sums.data()+tid*bins;
+      if (!packed)
+        {
+        for (size_t k=0; k<bins; ++k) s[k]+=v[k];
+        return;
+        }
+      // Accumulate directly from the packed FFT, without a power array.
+      s[0]+=A(v[0])*v[0];
+      for (size_t k=1; k<=(n-1)/2; ++k)
+        s[k]+=A(v[2*k-1])*v[2*k-1]+A(v[2*k])*v[2*k];
+      if ((n&1)==0) s[n/2]+=A(v[n-1])*v[n-1];
+      });
+  for (size_t t=1; t<nt; ++t)
+    for (size_t k=0; k<bins; ++k) sums[k]+=sums[t*bins+k];
+  A scale=A(1)/energy/A(count)/A(fs);
+  for (size_t k=0; k<bins; ++k)
+    out(k)=T(sums[k]*scale*((k>0 && k<=(n-1)/2) ? 2 : 1));
   }
 
 template<typename T> DUCC0_NOINLINE void windowed_spectrum(const cmav<T,1> &in,

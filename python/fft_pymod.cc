@@ -456,6 +456,78 @@ NpArr windowed_spectrum(const CNpArr &in, const CNpArr &window, size_t hop,
     (in, window, hop, power, out, nthreads))
   }
 
+class PyPowerFilterBank
+  {
+  private:
+    unique_ptr<PowerFilterBank<float>> single;
+    unique_ptr<PowerFilterBank<double>> dbl;
+    unique_ptr<PowerFilterBank<ldbl_t>> extended;
+
+    template<typename T> static auto make_bank(const CNpArr &filters)
+      {
+      auto bank=to_cmav<T,2>(filters, "filters");
+      py::gil_scoped_release release;
+      return make_unique<PowerFilterBank<T>>(bank);
+      }
+
+    template<typename T> static NpArr apply_impl(const PowerFilterBank<T> &bank,
+      const CNpArr &in, const CNpArr &window, size_t hop, double log_floor,
+      const OptNpArr &out_, size_t nthreads)
+      {
+      auto a=to_cmav<T,1>(in, "a");
+      auto w=to_cmav<T,1>(window, "window");
+      auto count=detail_fft::window_count<T>(a.size(), w.size(), hop);
+      MR_assert(bank.nbins()==w.size()/2+1, "bad filter shape");
+      MR_assert(count<=size_t(PTRDIFF_MAX)/sizeof(T)/bank.nbands(), "output too large");
+      auto [out, res]=get_OptNpArr_and_vmav<T,2>(out_, {count,bank.nbands()}, "out");
+      {
+      py::gil_scoped_release release;
+      bank.apply(a, w, hop, res, log_floor, nthreads);
+      }
+      return out;
+      }
+
+  public:
+    explicit PyPowerFilterBank(const CNpArr &filters)
+      {
+      if (isPyarr<float>(filters)) single=make_bank<float>(filters);
+      else if (isPyarr<double>(filters)) dbl=make_bank<double>(filters);
+      else if (isPyarr<ldbl_t>(filters)) extended=make_bank<ldbl_t>(filters);
+      else throw runtime_error("unsupported filter type");
+      }
+
+    NpArr apply(const CNpArr &a, const CNpArr &window, size_t hop, double log_floor,
+      const OptNpArr &out, size_t nthreads) const
+      {
+      if (single) return apply_impl(*single, a, window, hop, log_floor, out, nthreads);
+      if (dbl) return apply_impl(*dbl, a, window, hop, log_floor, out, nthreads);
+      return apply_impl(*extended, a, window, hop, log_floor, out, nthreads);
+      }
+  };
+
+template<typename T> static NpArr welch_density_internal(const CNpArr &in,
+  const CNpArr &window, size_t hop, double fs, bool detrend,
+  const OptNpArr &out_, size_t nthreads)
+  {
+  auto a = to_cmav<T,1>(in, "a");
+  auto w = to_cmav<T,1>(window, "window");
+  MR_assert(detail_fft::window_count<T>(a.size(), w.size(), hop)>0,
+    "need at least one complete frame");
+  auto [out, res] = get_OptNpArr_and_vmav<T,1>(out_, {w.size()/2+1}, "out");
+  {
+  py::gil_scoped_release release;
+  DUCC0_NAMESPACE::welch_density(a, w, hop, fs, res, detrend, nthreads);
+  }
+  return out;
+  }
+
+NpArr welch_density(const CNpArr &in, const CNpArr &window, size_t hop,
+  double fs, bool detrend, const OptNpArr &out, size_t nthreads)
+  {
+  DISPATCH(in, f64, f32, flong, welch_density_internal,
+    (in, window, hop, fs, detrend, out, nthreads))
+  }
+
 template<typename T> static NpArr convolve_axis_internal(const CNpArr &in_,
   NpArr &out_, size_t axis, const CNpArr &kernel_, size_t nthreads)
   {
@@ -892,6 +964,32 @@ numpy.ndarray (same shape and data type as `a`)
     The transformed data
 )""";
 
+const char *power_filter_apply_DS = R"""(Project complete frames directly onto a power filter bank.
+
+a and window are one-dimensional real floating-point arrays. hop is the
+positive number of samples between frame starts. The bank must have len(window)//2+1 rows.
+All arrays must have the same dtype as the filters. With log_floor=0, the result equals
+windowed_spectrum(a, window, hop, power=True) @ filters, up to rounding.
+A positive log_floor applies log(max(energy, log_floor)) elementwise.
+
+Return a real (frames, bands) array without bin doubling, normalization or
+padding. Optional out must match the result, be writable and C-contiguous
+and not overlap the inputs. nthreads=0 uses the system default.
+)""";
+
+const char *welch_density_DS = R"""(Estimate one-sided power spectral density by averaging complete frames.
+
+a and window are one-dimensional real floating-point arrays of the same
+dtype. hop is the positive frame spacing in samples and fs is the positive
+sample rate. detrend=True subtracts each frame mean before windowing.
+There is no padding. At least one complete frame is required.
+
+Return len(window)//2+1 bins, normalized by fs times the window's squared
+norm. Interior bins are doubled. Optional out must match the result, be
+writable and C-contiguous and not overlap either input. nthreads=0 uses
+the system default. The reduction order can vary with the thread count.
+)""";
+
 const char *windowed_spectrum_DS = R"""(Compute one-sided FFT magnitudes or squared magnitudes of real frames.
 
 Parameters
@@ -1014,6 +1112,15 @@ void add_fft(py::module_ &msup)
   m.def("dct", dct, dct_DS, "a"_a, "type"_a, "axes"_a=None, "inorm"_a=0,
     "out"_a=None, "nthreads"_a=1);
   m.def("dst", dst, dst_DS, "a"_a, "type"_a, "axes"_a=None, "inorm"_a=0,
+    "out"_a=None, "nthreads"_a=1);
+  py::class_<PyPowerFilterBank>(m, "PowerFilterBank",
+    "Reusable copy of nonnegative power weights, e.g. a mel filter bank. "
+    "Supply a real (frequency, band) matrix. Construct once per bank.")
+    .def(py::init<const CNpArr &>(), "filters"_a)
+    .def("apply", &PyPowerFilterBank::apply, power_filter_apply_DS, "a"_a,
+      "window"_a, "hop"_a, "log_floor"_a=0., "out"_a=None, "nthreads"_a=1);
+  m.def("welch_density", welch_density, welch_density_DS,
+    "a"_a, "window"_a, "hop"_a, "fs"_a, "detrend"_a=false,
     "out"_a=None, "nthreads"_a=1);
   m.def("windowed_spectrum", windowed_spectrum, windowed_spectrum_DS,
     "a"_a, "window"_a, "hop"_a, "power"_a=false, "out"_a=None, "nthreads"_a=1);

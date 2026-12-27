@@ -640,3 +640,106 @@ def test_windowed_spectrum_odd_frame_groups(dtype):
     y = fft.windowed_spectrum(x.ravel(), np.ones(257, dtype=dtype), 257)
     assert_allclose(y, np.broadcast_to(x[:, 3:4], y.shape),
                     rtol=24*tol[dtype], atol=0)
+
+
+@pmp("n,hop", [(1, 1), (2, 3), (7, 2), (64, 17), (257, 48), (400, 160), (1024, 512)])
+@pmp("dtype", dtypes)
+@pmp("nthreads", [1, 2])
+def test_windowed_bandpower(n, hop, dtype, nthreads):
+    rng = np.random.default_rng(735)
+    w = rng.uniform(-1, 1, n).astype(dtype)[::-1]
+    x = rng.normal(size=n + 35*hop + hop//2).astype(dtype)
+    bank = rng.uniform(0, 1, (n//2+1, 9)).astype(dtype)
+    bank[bank < .7] = 0
+    bank[:, 2] = 0
+    for a, f in [(x, bank), (x[::-1], bank[::-1, ::-1]),
+                 (x, np.asfortranarray(bank)), (x, np.zeros_like(bank))]:
+        a.flags.writeable = w.flags.writeable = f.flags.writeable = False
+        power = fft.windowed_spectrum(a, w, hop, power=True)
+        ref = power @ f
+        out = np.empty_like(ref)
+        plan = fft.PowerFilterBank(f)
+        y = plan.apply(a, w, hop, out=out, nthreads=nthreads)
+        assert y is out
+        if np.any(ref):
+            assert l2error(ref, y) < 40*tol[dtype]
+        else:
+            assert np.all(y == 0)
+        result = plan.apply(a, w, hop, log_floor=1e-5, nthreads=nthreads)
+        assert result.dtype == dtype
+        assert_allclose(result, np.log(np.maximum(ref, dtype(1e-5))),
+                        rtol=50*tol[dtype], atol=50*tol[dtype])
+
+
+@pmp("n,hop", [(1, 1), (2, 1), (5, 7), (64, 13), (257, 32), (1000, 250)])
+@pmp("dtype", dtypes)
+@pmp("detrend", [False, True])
+@pmp("nthreads", [1, 2])
+def test_welch_density(n, hop, dtype, detrend, nthreads):
+    rng = np.random.default_rng(894)
+    x = rng.normal(size=n + 38*hop + hop//2).astype(dtype)
+    w = rng.uniform(.1, .9, n).astype(dtype)[::-1]
+    for a in (x, x[::-1], x[::2]):
+        if len(a) < n:
+            continue
+        frames = np.lib.stride_tricks.sliding_window_view(a, n)[::hop]
+        if detrend:
+            frames = frames - frames.mean(axis=1, keepdims=True)
+        ref = (abs(fft.r2c(frames*w, axes=(-1,)))**2).mean(axis=0)
+        ref /= 8000*np.dot(w, w)
+        ref[1:(n+1)//2] *= 2
+        out = np.empty_like(ref)
+        got = fft.welch_density(a, w, hop, fs=8000., detrend=detrend,
+                                nthreads=nthreads, out=out)
+        assert got is out
+        if np.any(ref):
+            assert l2error(ref, got) < 32*tol[dtype]
+        else:
+            assert np.all(got == 0)
+
+
+def test_windowed_bandpower_and_welch_density_edges():
+    a, w = np.arange(16.), np.ones(8)
+    bank = np.broadcast_to(np.ones((1, 2)), (5, 2))
+    f, g = fft.PowerFilterBank(bank).apply, fft.welch_density
+    assert f(a[:7], w, 4).shape == (0, 2)
+    assert_allclose(f(a, w, 4, nthreads=0),
+                    fft.windowed_spectrum(a, w, 4, power=True) @ bank)
+    assert_allclose(g(a[:8], w, 3, 8., nthreads=0).sum(), np.mean(a[:8]**2))
+    for p in [0., -1., np.inf, np.nan]:
+        with pytest.raises(RuntimeError):
+            g(a, w, 4, p)
+    for p in [-1., np.inf, np.nan]:
+        with pytest.raises(RuntimeError):
+            f(a, w, 4, log_floor=p)
+    for bad in (bank[:-1], bank[:, :0], bank.astype('f'), -bank):
+        with pytest.raises(RuntimeError):
+            fft.PowerFilterBank(bad).apply(a, w, 4)
+    for v, win, h in ((a, w, 0), (a, w[:0], 4), (a, w.astype('f'), 4)):
+        with pytest.raises(RuntimeError):
+            f(v, win, h)
+        with pytest.raises(RuntimeError):
+            g(v, win, h, 1.)
+    for v, win in [(a[:7], w), (a, w*0)]:
+        with pytest.raises(RuntimeError):
+            g(v, win, 4, 1.)
+    for out in (a[:6].reshape(3, 2), w[:6].reshape(3, 2),
+                np.empty((2, 3)).T, np.empty((2, 2)), np.empty((3, 2), 'f')):
+        with pytest.raises(RuntimeError):
+            f(a[::-1], w, 4, out=out)
+    for out in (a[:5], w[:5], np.empty(10)[::2], np.empty(6), np.empty(5, 'f')):
+        with pytest.raises(RuntimeError):
+            g(a, w, 4, 8., out=out)
+
+
+def test_windowed_bandpower_snapshot():
+    x, w = np.arange(16.), np.ones(8)
+    filters = np.eye(5)[:, ::-1].copy()
+    plan = fft.PowerFilterBank(filters)
+    filters.fill(0)
+    expected = fft.windowed_spectrum(x, w, 4, power=True)[:, ::-1]
+    assert_allclose(plan.apply(x, w, 4), expected)
+    for bad in (np.inf, -np.inf, np.nan):
+        filters[2, 1] = bad
+        with pytest.raises(RuntimeError):
+            fft.PowerFilterBank(filters)
