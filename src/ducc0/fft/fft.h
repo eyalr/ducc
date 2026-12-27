@@ -225,6 +225,10 @@ template <typename Tfs> class cfftpass
     virtual bool exec_oop(const Tcs * /*in*/, Tcs * /*out*/, Tcs * /*buf*/,
       Tfs /*fct*/, bool /*fwd*/, size_t /*nthreads*/) const
       { return false; }
+    // Scratch size and input offset for an inverse exec_oop whose prepared
+    // input is already in the 64-byte-aligned scratch buffer, in Tcs units.
+    // A zero size means the pass does not support staging input in scratch.
+    virtual pair<size_t,size_t> staged_inverse_workspace() const { return {}; }
     // passes that can also work on data split into real and imaginary
     // planes (Tfs values, imaginary parts at in+N resp. out+N); the input or
     // the output may instead be interleaved complex numbers (iin, iout)
@@ -241,6 +245,10 @@ template <typename Tfs> class cfftpass
     virtual bool threaded() const { return false; }
     // the plan as text, see describe_tree (for DUCC0_FFT_TRACE)
     virtual string describe() const = 0;
+    // Inverse transform from a real half spectrum of N+1 bins, if supported.
+    virtual bool exec_fused_c2r(const Tcs * /*in*/, Tcs * /*out*/, const Tcs * /*tw*/,
+      Tfs /*fct*/, bool /*conj*/) const
+      { return false; }
 
     static vector<size_t> factorize(size_t N)
       {

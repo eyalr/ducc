@@ -708,12 +708,9 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
       return (M>=vlen) && with_value<4,8,12,16,24,32>(M, [&](auto m) DUCC0_LAMBDA_INLINE
         { if constexpr (m>=vlen) f(m); });
       }
-    /* M==Mc known at compile time: everything in registers, no inner plan
-       (not inlined: inlined into exec_, it made the other lengths slower) */
-    template<size_t Mc, bool fwd> DUCC0_NOINLINE void exec_ct_(const Tcs *src, Tcs *dst, Tfs fct) const
+    template<size_t Mc, bool fwd> DUCC0_ALWAYS_INLINE void finish_ct_(array<Tcv,Mc> &x,
+      Tcs *dst, Tfs fct) const
       {
-      array<Tcv,Mc> x;
-      static_for<Mc>([&](auto i) DUCC0_LAMBDA_INLINE{ x[i] = vload<Tfv>(src+vlen*i); });
       dft<Mc,fwd,Tfs>(x);
       static_for<(Mc+vlen-1)/vlen>([&](auto ib) DUCC0_LAMBDA_INLINE
         {
@@ -721,6 +718,60 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
         block<fwd>(x.data()+b, b, dst, fct);
         });
       }
+    /* M==Mc known at compile time: everything in registers, no inner plan
+       (not inlined: inlined into exec_, it made the other lengths slower) */
+    template<size_t Mc, bool fwd> DUCC0_NOINLINE void exec_ct_(const Tcs *src, Tcs *dst, Tfs fct) const
+      {
+      array<Tcv,Mc> x;
+      static_for<Mc>([&](auto i) DUCC0_LAMBDA_INLINE{ x[i] = vload<Tfv>(src+vlen*i); });
+      finish_ct_<Mc,fwd>(x, dst, fct);
+      }
+    static constexpr size_t c2r_upper_lane(size_t lane)
+      { return lane ? 2*vlen-lane : 0; }
+    DUCC0_ALWAYS_INLINE static Tcv align_c2r_upper(const Tcv &current, const Tcv &prev)
+      {
+      return {shuf<c2r_upper_lane>(current.r,prev.r),
+              shuf<c2r_upper_lane>(current.i,prev.i)};
+      }
+
+    // Merge real-input reconstruction and the 32-vector inverse codelet.
+    DUCC0_NOINLINE void exec_ct_c2r(const Tcs *src, Tcs *dst, const Tcs *rtw,
+      Tfs fct, bool conj) const
+      {
+      constexpr size_t Mc = 32, Nc = vlen*Mc;
+      const Tfs s = conj ? Tfs(-1) : Tfs(1);
+      array<Tcv,Mc> x;
+      Tcv prev;
+      static_for<Mc/2>([&](auto block) DUCC0_LAMBDA_INLINE
+        {
+        constexpr size_t k = decltype(block)::value, i = k*vlen;
+        auto a = vload<Tfv>(src+i), b = vload<Tfv>(src+Nc-i-vlen+1);
+        b = {shuf<sh_rev<vlen>>(b.r,b.r), shuf<sh_rev<vlen>>(b.i,b.i)};
+        if constexpr (k==0) { a.i[0]=0; b.i[0]=0; }
+        auto t = vload<Tfv>(rtw+i);
+        a.i*=s; b.i*=s;
+        auto er = a.r+b.r, ei = a.i-b.i, dr = a.r-b.r, di = a.i+b.i;
+        auto xr = dr*t.r+di*t.i, xi = di*t.r-dr*t.i;
+        x[k] = Tcv(fct*(er-xi), fct*(ei+xr));
+        Tcv upper(fct*(er+xi), fct*(xr-ei));
+        if constexpr (k==0)
+          {
+          x[0].r[0] = fct*(src[0].r+src[Nc].r);
+          x[0].i[0] = fct*(src[0].r-src[Nc].r);
+          }
+        else
+          // The current block supplies bin Nc-i, the preceding block supplies
+          // bins Nc-i+1 through Nc-i+vlen-1 in reverse order.
+          x[Mc-k] = align_c2r_upper(upper, prev);
+        prev = upper;
+        });
+      auto mid = src[Nc/2];
+      auto mid_i = -s*mid.i;
+      Tcv center(Tfv(fct*(mid.r+mid.r)), Tfv(fct*(mid_i+mid_i)));
+      x[Mc/2] = align_c2r_upper(center, prev);
+      finish_ct_<Mc,false>(x, dst, Tfs(1));
+      }
+
     // src and dst may be the same array
     template<bool fwd> void run(const Tcs *src, Tcs *dst, Tcs *sbuf, Tfs fct, size_t nthreads) const
       {
@@ -861,10 +912,33 @@ template <size_t vlen, typename Tfs> class cfftp_soa: public cfftpass<Tfs>
       for (const auto &p: passes) res += p->footprint();
       return res;
       }
+    virtual pair<size_t,size_t> staged_inverse_workspace() const
+      {
+      if constexpr ((vlen==8) && is_same_v<Tfs,float>)
+        if ((N==512) || (N==1024))
+          {
+          // Input at the second SoA buffer puts the first buffer at the
+          // start of scratch after skew(). The first pass reads all the
+          // input before any subsequent pass writes the second buffer.
+          return {bufsz, N+2048/sizeof(Tcs)};
+          }
+      return {};
+      }
     virtual bool exec_oop(const Tcs *in, Tcs *out, Tcs *buf, Tfs fct, bool fwd, size_t nthreads) const
       {
       fwd ? run<true>(in, out, buf, fct, nthreads) : run<false>(in, out, buf, fct, nthreads);
       return true;
+      }
+    virtual bool exec_fused_c2r(const Tcs *in, Tcs *out, const Tcs *rtw,
+      Tfs fct, bool conj) const
+      {
+      if constexpr (is_same_v<Tfs,float> && (vlen==8))
+        if (N==256)
+          {
+          exec_ct_c2r(in, out, rtw, fct, conj);
+          return true;
+          }
+      return false;
       }
   };
 
@@ -2092,12 +2166,16 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
     using Tcs = Cmplx<Tfs>;
     static constexpr size_t vl = fft1d_max_simdlen<Tfs>;
     static constexpr bool havesimd = (vl>1) && simd_exists<Tfs,vl>;
+    static constexpr bool float8 = havesimd && is_same_v<Tfs,float> && (vl==8);
     size_t N;
     Tcpass<Tfs> pass;
     aligned_array<Tcs> tw;
 
+    bool use_interleaved_pairs() const { return (N==512) || (N==1024) || (N==2048); }
+
     static constexpr size_t reverse_pairs(size_t lane)
       { return vl-2-(lane&~size_t(1))+(lane&1); }
+    static constexpr size_t swap_pair(size_t lane) { return lane^1; }
     static constexpr size_t even_lane(size_t lane) { return lane&~size_t(1); }
     static constexpr size_t odd_lane(size_t lane) { return lane|1; }
     static constexpr size_t alternating_lane(size_t lane) { return (lane&1) ? lane+vl : lane; }
@@ -2119,6 +2197,23 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
       auto upper = scale_hi*(sum-rot);
       storeu(scale_lo*(sum+rot), reinterpret_cast<Tfs *>(lo));
       storeu(shuf<reverse_pairs>(upper,upper), reinterpret_cast<Tfs *>(hi));
+      }
+
+    template<typename V> DUCC0_ALWAYS_INLINE static void prepare_interleaved(
+      const Tcs *lo, const Tcs *hi, const Tcs *roots, Tcs *out_lo, Tcs *out_hi,
+      const V &sign_lo, const V &sign_hi, const V &scale_lo, const V &scale_hi)
+      {
+      auto a = loadu<V>(reinterpret_cast<const Tfs *>(lo))*sign_lo;
+      auto b = loadu<V>(reinterpret_cast<const Tfs *>(hi));
+      auto w = loadu<V>(reinterpret_cast<const Tfs *>(roots));
+      auto bc = shuf<reverse_pairs>(b,b)*sign_hi;
+      auto sum = a+bc, diff = a-bc;
+      // Multiply the difference by i*conj(w).
+      auto rot = shuf<even_lane>(diff,diff)*shuf<swap_pair>(w,w)
+               + shuf<odd_lane>(diff,diff)*shuf<alternating_lane>(-w,w);
+      auto upper = scale_hi*(sum-rot);
+      storeu(scale_lo*(sum+rot), reinterpret_cast<Tfs *>(out_lo));
+      storeu(shuf<reverse_pairs>(upper,upper), reinterpret_cast<Tfs *>(out_hi));
       }
 
     // vl complex values at p, optionally in reversed order
@@ -2239,8 +2334,8 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
       out[M] = Tcs((r0.r-r0.i)*fct, 0);
       for_pairs(nthreads, [&](size_t i, size_t hi)
         {
-        if constexpr (havesimd && is_same_v<Tfs,float> && (vl==8))
-          if ((N==512) || (N==1024) || (N==2048))
+        if constexpr (float8)
+          if (use_interleaved_pairs())
             {
             using V = typename simd_select<Tfs,vl>::type;
             constexpr size_t v = vl/2;
@@ -2279,13 +2374,33 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
     virtual bool exec_c2r(const Tcs *in, Tfs *out, Tfs fct, bool conj, size_t nthreads) const
       {
       const size_t M = N/2;
-      // Keep the reconstructed input ahead of the complex FFT workspace.
-      scratch_space<Tcs> sbuf(M+numpy_bufsize());
-      Tcs *c = sbuf.data(), *rest = c+M;
+      auto dst = reinterpret_cast<Tcs *>(out);
+      if constexpr (float8)
+        if ((N==512) && pass->exec_fused_c2r(in, dst, tw.data(), fct, conj)) return true;
+      const auto [staged_size, input_offset] = [&]() -> pair<size_t,size_t>
+        {
+        if constexpr (float8)
+          if ((N==1024) || (N==2048)) return pass->staged_inverse_workspace();
+        return {};
+        }();
+      scratch_space<Tcs> sbuf(staged_size ? staged_size : M+numpy_bufsize());
+      auto c = sbuf.data()+input_offset;
       const Tfs s = conj ? Tfs(-1) : Tfs(1);
       c[0] = Tcs(fct*(in[0].r+in[M].r), fct*(in[0].r-in[M].r));
       for_pairs(nthreads, [&](size_t i, size_t hi)
         {
+        if constexpr (float8)
+          if (staged_size)
+            {
+            using V = typename simd_select<Tfs,vl>::type;
+            constexpr size_t v = vl/2;
+            const V sign_lo = shuf<alternating_lane>(V(Tfs(1)),V(s));
+            const V sign_hi = shuf<alternating_lane>(V(Tfs(1)),V(-s));
+            const V scale_lo(fct), scale_hi = shuf<alternating_lane>(scale_lo,V(-fct));
+            for (size_t xi=M-i; (i+v<=hi) && (i+2*v<=xi+2); i+=v, xi-=v)
+              prepare_interleaved(in+i, in+xi+1-v, tw.data()+i, c+i, c+xi+1-v,
+                sign_lo, sign_hi, scale_lo, scale_hi);
+            }
         if constexpr (havesimd)
           {
           using V = typename simd_select<Tfs,vl>::type;
@@ -2308,7 +2423,11 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
           c[xi] = Tcs(fct*(er+xi_), fct*(xr-ei));
           }
         });
-      c2c(c, reinterpret_cast<Tcs *>(out), rest, false, nthreads);
+      if (staged_size)
+        MR_assert(pass->exec_oop(c, dst, sbuf.data(), Tfs(1), false, nthreads),
+          "the complex plan did not accept staged inverse input");
+      else
+        c2c(c, dst, c+M, false, nthreads);
       return true;
       }
 

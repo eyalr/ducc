@@ -488,6 +488,32 @@ def test_real_contiguous_1d(dtype, n, inorm):
         np.testing.assert_array_equal(buf[[0, -1]], guard)
 
 
+@pmp("dtype", [np.float32, np.float64])
+@pmp("n", [512, 1024, 2048])
+@pmp("inplace", [False, True])
+def test_c2r_contiguous_1d(dtype, n, inplace):
+    rng = np.random.default_rng(80)
+    nbin = n//2+1
+    values = (rng.standard_normal(nbin) + 1j*rng.standard_normal(nbin)).astype(ctype[dtype])
+    guard = 37+19j
+    buf = np.full(nbin+2, guard, dtype=ctype[dtype])
+    spectrum = buf[1:-1]
+    real = spectrum.view(dtype)[:n] if inplace else np.empty(n, dtype=dtype)
+    for inorm, norm in enumerate(("forward", "ortho", "backward")):
+        for forward in (True, False):
+            spectrum[:] = values
+            spectrum[[0, -1]] = values[[0, -1]].real
+            spectrum.imag[0] = np.nan
+            spectrum.imag[-1] = np.inf
+            reference = values.astype(np.complex128)
+            if forward:
+                reference = reference.conj()
+            expected = np.fft.irfft(reference, n=n, norm=norm)
+            fft.c2r(spectrum, out=real, forward=forward, inorm=inorm, lastsize=n)
+            _assert_close(real, expected, max(8*tol[dtype], 1e-14))
+            np.testing.assert_array_equal(buf[[0, -1]], guard)
+
+
 @pmp("shp", shapes2D+shapes3D)
 def test_inplace_r2c_c2r(shp):
     shpc = list(shp)
