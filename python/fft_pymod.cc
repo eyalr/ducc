@@ -435,6 +435,27 @@ PyObject * good_size(PyObject * /*self*/, PyObject * args)
     real ? util1d::good_size_real(n) : util1d::good_size_cmplx(n));
   }
 
+template<typename T> static NpArr windowed_spectrum_internal(const CNpArr &in,
+  const CNpArr &window, size_t hop, bool power, const OptNpArr &out_, size_t nthreads)
+  {
+  auto a = to_cmav<T,1>(in, "a");
+  auto w = to_cmav<T,1>(window, "window");
+  auto count = detail_fft::window_count<T>(a.size(), w.size(), hop);
+  auto [out, res] = get_OptNpArr_and_vmav<T,2>(out_, {count,w.size()/2+1}, "out");
+  {
+  py::gil_scoped_release release;
+  DUCC0_NAMESPACE::windowed_spectrum(a, w, hop, res, power, nthreads);
+  }
+  return out;
+  }
+
+NpArr windowed_spectrum(const CNpArr &in, const CNpArr &window, size_t hop,
+  bool power, const OptNpArr &out, size_t nthreads)
+  {
+  DISPATCH(in, f64, f32, flong, windowed_spectrum_internal,
+    (in, window, hop, power, out, nthreads))
+  }
+
 template<typename T> static NpArr convolve_axis_internal(const CNpArr &in_,
   NpArr &out_, size_t axis, const CNpArr &kernel_, size_t nthreads)
   {
@@ -871,6 +892,33 @@ numpy.ndarray (same shape and data type as `a`)
     The transformed data
 )""";
 
+const char *windowed_spectrum_DS = R"""(Compute one-sided FFT magnitudes or squared magnitudes of real frames.
+
+Parameters
+----------
+a : one-dimensional numpy.ndarray of real floating-point values
+    Input signal. Strided views are supported.
+window : one-dimensional numpy.ndarray with the same dtype as `a`
+    Nonempty window. Its length N is the transform length.
+hop : positive integer
+    Distance in samples between the starts of successive frames.
+power : bool
+    If True, return squared magnitudes instead of magnitudes.
+out : numpy.ndarray or None
+    Optional writable C-contiguous result. Its memory must be disjoint
+    from the spans of both inputs. All arrays must be naturally aligned.
+nthreads : int
+    Number of threads across frames. Zero selects the system default.
+
+Returns
+-------
+numpy.ndarray
+    An array of shape (max(0, 1 + (len(a)-N)//hop), N//2+1) and the same
+    dtype as `a`. Row j contains the magnitudes of the unnormalized real
+    FFT of a[j*hop:j*hop+N] * window, squared if requested. Only complete
+    frames are included. No padding, centering or bin doubling is applied.
+)""";
+
 const char *convolve_axis_DS = R"""(Performs a circular convolution along one axis.
 
 The result is equivalent to
@@ -967,6 +1015,8 @@ void add_fft(py::module_ &msup)
     "out"_a=None, "nthreads"_a=1);
   m.def("dst", dst, dst_DS, "a"_a, "type"_a, "axes"_a=None, "inorm"_a=0,
     "out"_a=None, "nthreads"_a=1);
+  m.def("windowed_spectrum", windowed_spectrum, windowed_spectrum_DS,
+    "a"_a, "window"_a, "hop"_a, "power"_a=false, "out"_a=None, "nthreads"_a=1);
   m.def("convolve_axis", convolve_axis, convolve_axis_DS, "in"_a, "out"_a,
     "axis"_a, "kernel"_a, "nthreads"_a=1);
 

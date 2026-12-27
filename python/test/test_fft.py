@@ -546,3 +546,97 @@ def test_inplace_r2c_c2r(shp):
     fft.r2c(bufr, out=buf)
     fft.c2r(buf, out=bufr,inorm=2, lastsize=shp[-1], forward=False)
     _assert_close(ref, bufr, 1e-12)
+
+
+@pmp("n,hop", [(1, 2), (2, 1), (7, 9), (255, 64), (257, 30),
+               (400, 160), (512, 128), (1024, 1024)])
+@pmp("dtype", dtypes)
+@pmp("power", [False, True])
+@pmp("nthreads", [1, 2])
+def test_windowed_spectrum(n, hop, dtype, power, nthreads):
+    rng = np.random.default_rng(1013)
+    x = rng.normal(size=n + 36*hop + hop//2).astype(dtype)
+    w = rng.uniform(-1, 1, size=n).astype(dtype)
+    x.flags.writeable = w.flags.writeable = False
+    for a, win in [(x, w), (x[::-1], w[::-1]), (x[::2], w)]:
+        rows = max(0, 1 + (len(a)-n)//hop)
+        out = np.empty((rows, n//2+1), dtype=dtype)
+        got = fft.windowed_spectrum(a, win, hop, power=power,
+                                    nthreads=nthreads, out=out)
+        assert got is out
+        if rows:
+            ref = np.array([np.abs(fft.r2c(a[j*hop:j*hop+n]*win))
+                            for j in range(rows)])
+            if power:
+                ref *= ref
+            assert l2error(ref, got) < 12*tol[dtype]
+
+
+@pmp("length", [0, 7, 8, 10, 11, 12])
+def test_windowed_spectrum_edges(length):
+    x = np.arange(length, dtype=float)
+    result = fft.windowed_spectrum(x, np.ones(8), 3)
+    assert result.shape == (max(0, 1 + (length-8)//3), 5)
+    assert result.dtype == x.dtype
+    for j, row in enumerate(result):
+        assert_allclose(row, np.abs(np.fft.rfft(x[3*j:3*j+8])), rtol=1e-14)
+
+
+@pmp("dtype", [np.float32, np.float64])
+def test_windowed_spectrum_range(dtype):
+    # A representable magnitude can have a square outside the normal range.
+    for exponent in (np.finfo(dtype).maxexp*3//4, np.finfo(dtype).minexp*3//4):
+        x = np.zeros(8, dtype=dtype)
+        x[1] = np.ldexp(1., exponent)
+        y = fft.windowed_spectrum(x, np.ones_like(x), 1)
+        assert_allclose(y, x[1], rtol=4*tol[dtype], atol=0)
+
+
+def test_windowed_spectrum_invalid():
+    x = np.arange(16, dtype=float)
+    w = np.ones(8)
+    f = fft.windowed_spectrum
+    with pytest.raises(RuntimeError):
+        f(x, w, 0)
+    with pytest.raises(RuntimeError):
+        f(x, w[:0], 4)
+    for a, win in [(x[None], w), (x, w[None]), (x, w.astype('f')),
+                   (x.astype(int), w)]:
+        with pytest.raises((RuntimeError, TypeError)):
+            f(a, win, 4)
+    tmp = np.zeros(30)
+    for out in (tmp[:15].reshape(3, 5).astype('f'), tmp[:12].reshape(3, 4),
+                tmp[::2].reshape(3, 5), x[1:].reshape(3, 5)):
+        with pytest.raises(RuntimeError):
+            f(x, w, 4, out=out)
+    with pytest.raises(RuntimeError):
+        f(x, tmp[5:13], 4, out=tmp[:15].reshape(3, 5))
+    with pytest.raises(RuntimeError):
+        f(x[::-1], w, 4, out=x[:15].reshape(3, 5))
+
+
+def test_windowed_spectrum_large_broadcast():
+    if np.intp(0).itemsize < 8:
+        pytest.skip("requires 64-bit arrays")
+    a = np.broadcast_to(np.float64(1), (2**33,))
+    with pytest.raises(RuntimeError, match="output too large"):
+        fft.windowed_spectrum(a, a[:2**32], 1)
+
+
+def test_windowed_spectrum_broadcast():
+    w = np.broadcast_to(np.float32(0.5), (10,))
+    x = np.broadcast_to(np.float32(1), (20,))
+    ref = np.zeros((6, 6), np.float32)
+    ref[:, 0] = 25
+    assert_allclose(fft.windowed_spectrum(x, w, 2, power=True, nthreads=0), ref,
+                    atol=1e-10, rtol=1e-6)
+
+
+@pmp("dtype", [np.float32, np.float64])
+def test_windowed_spectrum_odd_frame_groups(dtype):
+    # SIMD frames and scalar remainder must both retain the last complex bin.
+    x = np.zeros((35, 257), dtype=dtype)
+    x[:, 3] = np.ldexp(dtype(1), np.finfo(dtype).maxexp*3//4)
+    y = fft.windowed_spectrum(x.ravel(), np.ones(257, dtype=dtype), 257)
+    assert_allclose(y, np.broadcast_to(x[:, 3:4], y.shape),
+                    rtol=24*tol[dtype], atol=0)

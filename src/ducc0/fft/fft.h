@@ -1135,6 +1135,26 @@ template<typename T> void r2r_genuine_hartley(const cfmav<T> &in,
 template<typename T> void r2r_genuine_fht(const cfmav<T> &in,
   const vfmav<T> &out, const shape_t &axes, T fct, size_t nthreads=1);
 
+template<typename T> inline size_t window_count(size_t len, size_t n, size_t hop)
+  {
+  MR_assert(n>0, "window must not be empty");
+  MR_assert(hop>0, "hop must be positive");
+  const size_t count = len<n ? 0 : 1+(len-n)/hop;
+  // Broadcast inputs can describe more output than can be addressed.
+  MR_assert(count<=size_t(PTRDIFF_MAX)/sizeof(T)/(n/2+1), "output too large");
+  return count;
+  }
+
+/// One-sided magnitudes or powers of complete, unpadded real frames.
+/** Frame j starts at sample j*hop. No normalization or bin doubling.
+ *  For a window of length n, out has one row of n/2+1 bins per complete
+ *  frame and must be C-contiguous. Its storage must be disjoint from
+ *  the spans of in and window. Threads process independent frames.
+ */
+template<typename T> DUCC0_NOINLINE void windowed_spectrum(const cmav<T,1> &in,
+  const cmav<T,1> &window, size_t hop, const vmav<T,2> &out, bool power=false,
+  size_t nthreads=1);
+
 /// Convolution and zero-padding/truncation along one axis
 /** This performs a circular convolution with the kernel \a kernel on axis
  *  \a axis of \a in, applies the necessary zero-padding/truncation on this
@@ -1251,6 +1271,7 @@ using detail_fft::r2r_separable_fht;
 using detail_fft::r2r_genuine_fht;
 using detail_fft::dct;
 using detail_fft::dst;
+using detail_fft::windowed_spectrum;
 using detail_fft::convolve_axis;
 
 inline size_t good_size_complex(size_t n)

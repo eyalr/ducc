@@ -1487,6 +1487,99 @@ template<typename T> DUCC0_NOINLINE void dst(const cfmav<T> &in, const vfmav<T> 
     general_nd<T_dcst23<T>>(in, out, axes, fct, nthreads, exec);
   }
 
+template<typename T> DUCC0_NOINLINE void windowed_spectrum(const cmav<T,1> &in,
+  const cmav<T,1> &window, size_t hop, const vmav<T,2> &out, bool power,
+  size_t nthreads)
+  {
+  const size_t n=window.size(), count=window_count<T>(in.size(), n, hop), bins=n/2+1;
+  MR_assert((out.shape(0)==count) && (out.shape(1)==bins), "bad output shape");
+  if (count==0) return;
+  MR_assert(out.contiguous(), "out must be C-contiguous");
+  const auto dst = reinterpret_cast<uintptr_t>(out.data());
+  MR_assert(dst%alignof(T)==0, "unaligned output");
+  auto check_input = [&](const cmav<T,1> &a)
+    {
+    auto first = reinterpret_cast<uintptr_t>(a.data());
+    MR_assert(first%alignof(T)==0, "unaligned input");
+    auto last = reinterpret_cast<uintptr_t>(a.data()+ptrdiff_t(a.size()-1)*a.stride(0));
+    if (first>last) swap(first,last);
+    MR_assert((last+sizeof(T)<=dst) || (dst+out.size()*sizeof(T)<=first),
+      "output overlaps input or window");
+    };
+  check_input(in);
+  check_input(window);
+
+  auto plan = get_plan<pocketfft_r<T>>(n, true);
+  execParallel(count, min(count, adjust_nthreads(nthreads)), [&](size_t lo, size_t hi)
+    {
+    // Odd lengths lack the even-size plan's vectorized half-size FFT.
+    // For these, run adjacent frames in SIMD lanes if they fit in L2.
+    constexpr auto vl=fft1d_max_simdlen<T>;
+    if constexpr ((vl>1) && simd_exists<T,vl>)
+      if ((n>1) && (n&1) && (hi-lo>=vl) && (in.stride(0)==1))
+        {
+        using V = add_vec_t<T,vl>;
+        auto batch = get_plan<pocketfft_r<T>>(n, false);
+        if (n+batch->bufsize()<=cache_info().l2/sizeof(V))
+          {
+          aligned_array<V> work(n+batch->bufsize());
+          cfmav<T> frames(in.data()+lo*hop, {hi-lo,n}, {ptrdiff_t(hop),1});
+          vfmav<T> rows(out.data()+lo*bins, {hi-lo,bins});
+          multi_iter<vl> it(frames, rows, 1, 1, 0);
+          for (; hi-lo>=vl; lo+=vl)
+            {
+            it.advance(vl);
+            copy_input(it, frames, work.data());
+            for (size_t k=0; k<n; ++k) work[k]*=V(window(k));
+            auto v=batch->exec(work.data(), work.data()+n, T(1), true);
+            // Compact in place. Both components of bin k are at or after k.
+            if (power)
+              {
+              v[0]*=v[0];
+              for (size_t k=1; k<bins; ++k)
+                v[k]=v[2*k-1]*v[2*k-1]+v[2*k]*v[2*k];
+              }
+            else
+              {
+              for (size_t i=0; i<vl; ++i) v[0][i]=abs(T(v[0][i]));
+              for (size_t k=1; k<bins; ++k)
+                for (size_t i=0; i<vl; ++i)
+                  v[k][i]=hypot(T(v[2*k-1][i]), T(v[2*k][i]));
+              }
+            copy_output(it, v, rows);
+            }
+          if (lo==hi) return;
+          }
+        }
+    // Consume the packed real FFT result directly. Each worker reuses
+    // one frame and the plan's scratch space, independent of clip length.
+    aligned_array<T> buf(n+plan->bufsize()+4096/sizeof(T));
+    T *frame=buf.data(), *tmp=frame+n+skew(frame, frame+n);
+    const auto si=in.stride(0), sw=window.stride(0);
+    for (size_t j=lo; j<hi; ++j)
+      {
+      auto src = in.data()+ptrdiff_t(j*hop)*si;
+      if ((si==1) && (sw==1))
+        for (size_t k=0; k<n; ++k) frame[k]=src[k]*window.data()[k];
+      else
+        for (size_t k=0; k<n; ++k)
+          frame[k]=src[ptrdiff_t(k)*si]*window.data()[ptrdiff_t(k)*sw];
+      const T *v=plan->exec(frame, tmp, T(1), true);
+      T *row=out.data()+j*bins;
+      // FFTPACK order: real DC, pairs of real/imaginary parts, then
+      // a real Nyquist bin only for even lengths.
+      row[0]=power ? v[0]*v[0] : abs(v[0]);
+      if (power)
+        for (size_t k=1; k<=(n-1)/2; ++k)
+          row[k]=v[2*k-1]*v[2*k-1]+v[2*k]*v[2*k];
+      else
+        for (size_t k=1; k<=(n-1)/2; ++k)
+          row[k]=hypot(v[2*k-1], v[2*k]);
+      if ((n&1)==0) row[n/2]=power ? v[n-1]*v[n-1] : abs(v[n-1]);
+      }
+    });
+  }
+
 template<typename T> DUCC0_NOINLINE void r2c(const cfmav<T> &in,
   const vfmav<complex<T>> &out, size_t axis, bool forward, T fct,
   size_t nthreads)
