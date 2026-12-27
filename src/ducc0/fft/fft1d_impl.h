@@ -890,9 +890,11 @@ template <typename Tfs> class cfftpblue: public cfftpass_impl<cfftpblue<Tfs>,Tfs
         return util1d::good_size_cmplx(ip*2-1, 16);
       const auto padded = util1d::good_size_cmplx(ip*2-1);
       // At length 2*ip-2, the equal kernel values at offsets ±(ip-1)
-      // share one slot. Use it when it avoids a radix-7 or radix-11 pass.
+      // share one slot. Use a 5-smooth length with a factor of 5 when it
+      // avoids a radix-11 pass and saves more than 1% of the padded length.
       const auto shortened = ip*2-2;
-      if ((ip>=137) && ((padded%7==0) || (padded%11==0)) &&
+      if ((ip>=137) && (padded%11==0) && (shortened%5==0) &&
+          (padded-shortened>padded/100) &&
           (util1d::good_size_real_naive(shortened)==shortened))
         return shortened;
       return padded;
@@ -1003,11 +1005,7 @@ template <typename Tfs> class cfftpblue: public cfftpass_impl<cfftpblue<Tfs>,Tfs
       Tfs xn2 = Tfs(1)/Tfs(ip2);
       tbkf[0] = bk[0]*xn2;
       for (size_t m=1; m<ip; ++m)
-        {
-        tbkf[m] = bk[m]*xn2;
-        if (m!=ip2-m)
-          tbkf[ip2-m] = tbkf[m];
-        }
+        tbkf[m] = tbkf[ip2-m] = bk[m]*xn2;
       for (size_t m=ip;m<=(ip2-ip);++m)
         tbkf[m].Set(0.,0.);
       aligned_array<Tcs> buf(subplan->bufsize());
