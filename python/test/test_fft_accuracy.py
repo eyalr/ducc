@@ -36,9 +36,11 @@ Complex, single contiguous 1-D transforms (plan with vectorize=true):
   381 (3*127)              multipass with a Bluestein pass inside (last pass, ido=1)
   12769 (113^2) 15481 (113*137) 16637 (127*131)
                            Rader / Bluestein passes with ido > 1 (not the last factor)
+  151*157                  intermediate Bluestein pass with convolution length 300
+  8*151                    Bluestein subplan of an even transform
   17 29 37 41 53 61 73 89 97 101 109 113 1009 7681 65537
                            Rader: whole prime, (p-1)%4==0 and 13-smooth
-  19 23 31 43 47 127 137 1013 4099
+  19 23 31 43 47 127 137 151 1013 4099
                            Bluestein: the other primes (137: 136=8*17)
   16 32 64 ... 2^17, 48 96 768 6144 3*2^15, 100 1000 10^4 10^5, 30030
                            SoA plan cfftp_soa at the widest vl with N%vl==0
@@ -87,6 +89,8 @@ Real (rfftpass make_pass; 1-D: vectorize=true, N-D lines: false):
   17 19 23 31 127 51       generic real radix (prime < 135), alone and inside
   137 139 411 1009         rfftpblue (prime factor >= 135)
   323 19043 (137*139)      generic radix / rfftpblue with ido > 1
+  151*157                  rfftpblue with ido > 1 and convolution length 300
+  8*151                    rfftp_complexify with a Bluestein subplan
   15 105 3125 15015        real multipass
   2^20 78732 118098, nthreads 4
                            1-D r2c/c2r with threads: its complex FFT of length
@@ -208,9 +212,9 @@ def crand(shape, dtype, seed):
 
 len_c1d = ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
            + [15, 105, 143, 1287, 2187, 3125, 15015]
-           + [51, 323, 327, 339, 381, 12769, 15481, 16637]
+           + [51, 323, 327, 339, 381, 12769, 15481, 16637, 151*157, 8*151]
            + [17, 29, 37, 41, 53, 61, 73, 89, 97, 101, 109, 113, 1009, 7681, 65537]
-           + [19, 23, 31, 43, 47, 127, 137, 1013, 4099]
+           + [19, 23, 31, 43, 47, 127, 137, 151, 1013, 4099]
            + [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 2**17]
            + [48, 96, 768, 6144, 3*2**15, 100, 1000, 10**4, 10**5, 30030]
            + [18, 20, 30, 36, 50, 72, 500, 4374, 6250]
@@ -292,7 +296,7 @@ def test_c2c_nd(shape, axes, dtype):
 len_r1d = ([1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13]
            + [32, 64, 100, 128, 1024, 4096, 12288, 4374, 65536, 100000, 2**20]
            + [17, 19, 23, 31, 127, 51]
-           + [137, 139, 411, 1009, 323, 19043]
+           + [137, 139, 411, 1009, 323, 19043, 151*157, 8*151]
            + [15, 105, 3125, 15015])
 
 

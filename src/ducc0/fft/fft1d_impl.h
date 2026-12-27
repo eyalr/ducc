@@ -883,6 +883,21 @@ template <typename Tfs> class cfftpblue: public cfftpass_impl<cfftpblue<Tfs>,Tfs
     size_t bufsz;
     bool need_cpy;
 
+    static size_t convolution_size(size_t ip, bool vectorize)
+      {
+      // A vectorized sub-transform wants a length divisible by 16 (cfftp_soa).
+      if (vectorize)
+        return util1d::good_size_cmplx(ip*2-1, 16);
+      const auto padded = util1d::good_size_cmplx(ip*2-1);
+      // At length 2*ip-2, the equal kernel values at offsets ±(ip-1)
+      // share one slot. Use it when it avoids a radix-7 or radix-11 pass.
+      const auto shortened = ip*2-2;
+      if ((ip>=137) && ((padded%7==0) || (padded%11==0)) &&
+          (util1d::good_size_real_naive(shortened)==shortened))
+        return shortened;
+      return padded;
+      }
+
     auto WA(size_t x, size_t i) const
       { return wa[i-1+x*(ido-1)]; }
 
@@ -959,8 +974,7 @@ template <typename Tfs> class cfftpblue: public cfftpass_impl<cfftpblue<Tfs>,Tfs
     cfftpblue(size_t l1_, size_t ido_, size_t ip_, const Troots<Tfs> &roots,
       bool vectorize=false, size_t nthreads=1)
       : l1(l1_), ido(ido_), ip(ip_),
-        // a vectorized sub-transform wants a length divisible by 16 (cfftp_soa)
-        ip2(vectorize ? util1d::good_size_cmplx(ip*2-1, 16) : util1d::good_size_cmplx(ip*2-1)),
+        ip2(convolution_size(ip, vectorize)),
         subplan(cfftpass<Tfs>::make_pass(ip2, vectorize, nthreads)), wa((ip-1)*(ido-1)),
         bk(ip), bkf(ip2/2+1)
       {
@@ -989,7 +1003,11 @@ template <typename Tfs> class cfftpblue: public cfftpass_impl<cfftpblue<Tfs>,Tfs
       Tfs xn2 = Tfs(1)/Tfs(ip2);
       tbkf[0] = bk[0]*xn2;
       for (size_t m=1; m<ip; ++m)
-        tbkf[m] = tbkf[ip2-m] = bk[m]*xn2;
+        {
+        tbkf[m] = bk[m]*xn2;
+        if (m!=ip2-m)
+          tbkf[ip2-m] = tbkf[m];
+        }
       for (size_t m=ip;m<=(ip2-ip);++m)
         tbkf[m].Set(0.,0.);
       aligned_array<Tcs> buf(subplan->bufsize());
