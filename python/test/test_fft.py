@@ -559,6 +559,35 @@ def test_odd_prime_real_fft(dtype, length):
 
 
 @pmp("dtype", [np.float32, np.float64])
+@pmp("length,rows", [(3*139, 3), (2*139, 9), (139**2, 1), (2*521, 3)])
+def test_composite_length_real_fft(dtype, length, rows):
+    rng = np.random.default_rng(139)
+    shape = (rows, length) if rows > 1 else (length,)
+    samples = rng.standard_normal(shape).astype(dtype)
+    samples.flags.writeable = False
+    bins = length//2+1
+    spectrum = np.empty((*shape[:-1], bins), dtype=ctype[dtype])
+    reference = np.fft.rfft(samples.astype(np.float64))
+    restored = np.empty_like(samples)
+    for forward in (True, False):
+        assert fft.r2c(samples, axes=(-1,), forward=forward, out=spectrum) is spectrum
+        _assert_close(spectrum, reference if forward else reference.conj(), 10*tol[dtype])
+        np.testing.assert_array_equal(spectrum[..., 0].imag, 0)
+        if length % 2 == 0:
+            np.testing.assert_array_equal(spectrum[..., -1].imag, 0)
+
+        # Odd lengths retain the last bin's imaginary part. Even lengths
+        # discard it at Nyquist, just as both lengths discard imaginary DC.
+        spectrum[..., 0].imag = 3
+        spectrum[..., -1].imag = 5
+        values = spectrum.astype(np.complex128)
+        expected = np.fft.irfft(values.conj() if forward else values, n=length)
+        assert fft.c2r(spectrum, axes=(-1,), lastsize=length, forward=forward,
+                       inorm=2, out=restored) is restored
+        _assert_close(restored, expected, 10*tol[dtype])
+
+
+@pmp("dtype", [np.float32, np.float64])
 @pmp("shape,axes", [
     ((2, 2, 2), (0, 1, 2)),
     ((3, 2, 2, 2, 2), (2, 4, 1, 3)),

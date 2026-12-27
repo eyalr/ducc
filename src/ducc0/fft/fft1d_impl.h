@@ -1703,17 +1703,25 @@ template<typename Tfs> class rfftpblue_short: public rfftpass_impl<rfftpblue_sho
   {
   private:
     using Tcs = Cmplx<Tfs>;
-    const size_t n, k, m;
+    const size_t l1, n, m;
     const Tcpass<Tfs> plan;
     aligned_array<Tcs> chirp, kernel;
 
-    template<bool fwd, typename Tfd> Tfd *exec_
-      (Tfd * DUCC0_RESTRICT cc, Tfd * /*ch*/, Tfd * DUCC0_RESTRICT buf,
-       size_t nthreads) const
+    template<bool fwd, typename Tfd>
+    void exec_one(Tfd * DUCC0_RESTRICT cc, Tfd * DUCC0_RESTRICT buf,
+      size_t nthreads) const
       {
       using Tcd = Cmplx<Tfd>;
+      const size_t k=chirp.size();
       auto a = reinterpret_cast<Tcd *>(buf);
-      auto copy = plan->needs_copy() ? a+m : a;
+      const bool need_copy=plan->needs_copy();
+      auto copy = need_copy ? a+m : a;
+      if (need_copy && (l1>1))
+        {
+        // Keep the convolution buffers away from a shared 4 KiB page offset.
+        const size_t delta=(m*sizeof(Tcd)) & 4095;
+        if ((delta<1024) || (delta>3072)) copy+=2048/sizeof(Tcd);
+        }
       auto work = copy+m;
       if constexpr (fwd)
         {
@@ -1757,15 +1765,44 @@ template<typename Tfs> class rfftpblue_short: public rfftpass_impl<rfftpblue_sho
         for (size_t j=k; j<n; ++j)
           cc[j] = dc - Tfs(2)*(res[j].r*chirp[n-j].r-res[j].i*chirp[n-j].i);
         }
-      return cc;
+      }
+
+    template<bool fwd, typename Tfd> Tfd *exec_
+      (Tfd * DUCC0_RESTRICT cc, Tfd * DUCC0_RESTRICT ch, Tfd * DUCC0_RESTRICT buf,
+       size_t nthreads) const
+      {
+      if (l1==1)
+        {
+        exec_one<fwd>(cc, buf, nthreads);
+        return cc;
+        }
+      // At ido==1 the forward pass gathers the strided real columns into
+      // contiguous packed rows. The inverse pass reverses that layout change.
+      for (size_t row=0; row<l1; ++row)
+        {
+        if constexpr (fwd)
+          {
+          auto line=ch+row*n;
+          for (size_t j=0; j<n; ++j) line[j]=cc[row+j*l1];
+          exec_one<true>(line, buf, nthreads);
+          }
+        else
+          {
+          auto line=cc+row*n;
+          exec_one<false>(line, buf, nthreads);
+          for (size_t j=0; j<n; ++j) ch[row+j*l1]=line[j];
+          }
+        }
+      return ch;
       }
 
   public:
-    rfftpblue_short(size_t n_, bool vectorize, size_t nthreads)
-      : n(n_), k(n/2+1),
-        m(vectorize ? util1d::good_size_cmplx(n+k-1,16) : util1d::good_size_cmplx(n+k-1)),
-        plan(cfftpass<Tfs>::make_pass(m, vectorize, nthreads)), chirp(k), kernel(m)
+    rfftpblue_short(size_t l1_, size_t n_, bool vectorize, size_t nthreads)
+      : l1(l1_), n(n_),
+        m(vectorize ? util1d::good_size_cmplx(n+n/2,16) : util1d::good_size_cmplx(n+n/2)),
+        plan(cfftpass<Tfs>::make_pass(m, vectorize, nthreads)), chirp(n/2+1), kernel(m)
       {
+      const size_t k=chirp.size();
       UnityRoots<Tfs,Tcs> roots(2*n);
       size_t square=0;
       chirp[0].Set(1,0);
@@ -1788,8 +1825,13 @@ template<typename Tfs> class rfftpblue_short: public rfftpass_impl<rfftpblue_sho
 
     virtual string describe() const
       { return describe_passes("rfftpblue_short("+to_string(n)+" via "+to_string(m)+")", vector{plan}); }
-    virtual size_t bufsize() const { return 2*(m*(1+plan->needs_copy())+plan->bufsize()); }
-    virtual bool needs_copy() const { return false; }
+    virtual size_t bufsize() const
+      {
+      const bool need_copy=plan->needs_copy();
+      const size_t padding=(need_copy && (l1>1)) ? 2048/sizeof(Tcs) : 0;
+      return 2*(m*(1+need_copy)+plan->bufsize()+padding);
+      }
+    virtual bool needs_copy() const { return l1!=1; }
     virtual size_t footprint() const
       { return plan->footprint()+(chirp.size()+kernel.size())*sizeof(Tcs); }
 
@@ -2270,8 +2312,8 @@ template<typename Tfs> Trpass<Tfs> rfftpass<Tfs>::make_pass(size_t l1,
   // other primes: the generic pass, from 135 on Bluestein (via a complex plan)
   if (ip<135)
     return make_shared<rfftpR<0,Tfs>>(l1, ido, roots, ip);
-  if ((l1==1) && (ido==1) && (ip&1) && !prefer_rader(ip))
-    return make_shared<rfftpblue_short<Tfs>>(ip, vectorize, nthreads);
+  if ((ido==1) && (ip&1) && !prefer_rader(ip))
+    return make_shared<rfftpblue_short<Tfs>>(l1, ip, vectorize, nthreads);
   return make_shared<rfftpblue<Tfs>>(l1, ido, ip, roots, vectorize, nthreads);
   }
 
