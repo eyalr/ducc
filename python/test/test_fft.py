@@ -37,6 +37,31 @@ def test_c2c_unaligned_singleton_strides():
     np.testing.assert_array_equal(out, np.array([2.+3.j]))
 
 
+@pmp("dtype,columns,order", [(np.complex128, 256, "C"), (np.complex64, 512, "F")])
+@pmp("inplace", [False, True])
+def test_c2c_dense_fourstep(dtype, columns, order, inplace):
+    rng = np.random.default_rng(4096)
+    shape, axis = ((4096, columns), 0) if order == "C" else ((columns, 4096), 1)
+    axes = (1 - axis, axis)
+    source = np.empty(shape, dtype=dtype, order=order)
+    source.real = rng.standard_normal(shape)
+    source.imag = rng.standard_normal(shape)
+    reference = source.astype(np.complex128)
+    if inplace:
+        out = source
+        expected = np.fft.ifftn(reference, axes=axes)
+    else:
+        source.flags.writeable = False
+        out = np.empty_like(source)
+        expected = np.fft.fftn(reference, axes=axes, norm="ortho")
+
+    assert fft.c2c(source, axes=axes, out=out, forward=not inplace,
+                   inorm=2 if inplace else 1, nthreads=4) is out
+    _assert_close(out, expected, 10 * tol[out.real.dtype.type])
+    if not inplace:
+        np.testing.assert_array_equal(source, reference)
+
+
 def test_r2c_rejects_zero_length_transform_axis():
     with pytest.raises(RuntimeError, match="no zero-sized FFTs"):
         fft.r2c(np.empty((0,), dtype=np.float64))
@@ -651,6 +676,67 @@ def test_real_fft_batched_repacking(dtype, ctype, length, inplace):
             assert_allclose(real, expected, rtol=rtol, atol=inverse_atol)
             assert np.all(storage[[0, -1], :] == guard)
             assert np.all(storage[:, [0, -1]] == guard)
+
+
+@pmp("dtype,length", [(np.float32, 2), (np.float64, 31),
+                      (np.float32, 1025), (np.float64, 2048)])
+@pmp("reversed_input", [False, True])
+def test_c2r_strided_spectrum(dtype, length, reversed_input):
+    rng = np.random.default_rng(190)
+    bins, columns = length // 2 + 1, 129
+    src = np.full((2 * bins + 2, columns + 2), 17 + 5j, dtype=ctype[dtype])
+    spectrum = src[1:-1:2, 1:-1]
+    if reversed_input:
+        spectrum = spectrum[::-1, ::-1]
+    spectrum.real = rng.standard_normal(spectrum.shape)
+    spectrum.imag = rng.standard_normal(spectrum.shape)
+    spectrum[0].imag = np.nan
+    if length % 2 == 0:
+        spectrum[-1].imag = np.inf
+    spectrum.flags.writeable = False
+    original = src.copy()
+    result = np.full((2 * length + 2, columns + 2), 73, dtype=dtype)
+    out = result[-2:0:-2, 1:-1]
+    guards = np.ones(result.shape, dtype=bool)
+    guards[-2:0:-2, 1:-1] = False
+
+    for forward in (True, False):
+        reference = spectrum.astype(np.complex128)
+        reference[0].imag = 0
+        if length % 2 == 0:
+            reference[-1].imag = 0
+        if forward:
+            reference = reference.conj()
+        for inorm, norm in enumerate(("forward", "ortho", "backward")):
+            expected = np.fft.irfft(reference, n=length, axis=0, norm=norm)
+            assert fft.c2r(spectrum, axes=(0,), lastsize=length, forward=forward,
+                           inorm=inorm, out=out, nthreads=4) is out
+            _assert_close(out, expected, 10 * tol[dtype])
+            np.testing.assert_array_equal(result[guards], 73)
+    np.testing.assert_array_equal(src, original)
+
+
+@pmp("dtype,length", [(np.float32, 1025), (np.float64, 1024)])
+def test_c2r_dense_planes(dtype, length):
+    rng = np.random.default_rng(291)
+    batch, rows = 17, 127
+    shape, axes = (batch, rows, length // 2 + 1), (1, 2)
+    spectrum = np.empty(shape, dtype=ctype[dtype])
+    spectrum.real = rng.standard_normal(shape)
+    spectrum.imag = rng.standard_normal(shape)
+    original = spectrum.astype(np.complex128)
+    spectrum.flags.writeable = False
+    storage = np.full((batch + 2, rows, length), 59, dtype=dtype)
+    out = storage[1:-1]
+
+    for forward, inorm, norm in ((True, 1, "ortho"), (False, 2, "backward")):
+        reference = original.conj() if forward else original
+        expected = np.fft.irfftn(reference, s=(rows, length), axes=axes, norm=norm)
+        assert fft.c2r(spectrum, axes=axes, lastsize=length, forward=forward,
+                       inorm=inorm, out=out, nthreads=1) is out
+        _assert_close(out, expected, 10 * tol[dtype])
+        np.testing.assert_array_equal(storage[[0, -1]], 59)
+    np.testing.assert_array_equal(spectrum, original)
 
 
 @pmp("dtype", [np.float32, np.float64])

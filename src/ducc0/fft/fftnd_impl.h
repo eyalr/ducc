@@ -867,7 +867,7 @@ template<typename T> size_t fourstep_n1(const fmav_info &in, const fmav_info &ou
 struct ExecC2C;
 template<typename T> void c2c_fourstep(const cfmav<Cmplx<T>> &in,
   const vfmav<Cmplx<T>> &out, size_t axis, size_t n1, bool forward, T fct,
-  size_t nthreads);
+  size_t nthreads, bool transform_rows=false);
 
 /* The transforms along axes, one axis after the other: the first reads in,
    the others work on out in place. c2c along a strided axis may run as a
@@ -876,6 +876,24 @@ template<typename Tplan, typename T, typename T0, typename Exec>
 DUCC0_NOINLINE void general_nd_axes(const cfmav<T> &in, const vfmav<T> &out,
   const shape_t &axes, T0 fct, size_t nthreads, const Exec &exec)
   {
+  if constexpr (is_same_v<Exec,ExecC2C>)
+    if ((in.ndim()==2) && (axes.size()==2))
+      for (size_t axis : axes)
+        {
+        const ptrdiff_t cols = ptrdiff_t(in.shape(1-axis));
+        if ((in.stride(1-axis)!=1) || (out.stride(1-axis)!=1)
+            || (in.stride(axis)<cols) || (out.stride(axis)<cols))
+          continue;
+        // The strided pass normally follows the row pass and reads out.
+        if (size_t n1=fourstep_n1<T0>(out, out, axis, nthreads))
+          {
+          if (util::trace())
+            util::trace_line(util::axis_info(in, out, axis)+": c2c_fourstep "
+              +to_string(n1)+"x"+to_string(in.shape(axis)/n1)+" with row transforms");
+          c2c_fourstep<T0>(in, out, axis, n1, exec.forward, fct, nthreads, true);
+          return;
+          }
+        }
   // a 1-D array: one transform, which gets all threads (its plan knows how many)
   size_t nth1d = (in.ndim()==1) ? util::nthreads_1d(nthreads) : 1;
   // Out of place, an axis that is contiguous in out but not in in goes last
@@ -990,7 +1008,7 @@ template<typename T0> struct ExecC2CTw
 
 template<typename T> void c2c_fourstep(const cfmav<Cmplx<T>> &in,
   const vfmav<Cmplx<T>> &out, size_t axis, size_t n1, bool forward, T fct,
-  size_t nthreads)
+  size_t nthreads, bool transform_rows)
   {
   const size_t n=in.shape(axis), n2=n/n1, nd=in.ndim();
   const ptrdiff_t si=in.stride(axis), so=out.stride(axis);
@@ -1024,12 +1042,40 @@ template<typename T> void c2c_fourstep(const cfmav<Cmplx<T>> &in,
   general_nd<pocketfft_c<T>>(cfmav<Cmplx<T>>(v2), v2, {axis+1}, T(1), nthreads, ExecC2C{forward});
   // step 3: hyperplane j must receive the content of plane src(j)
   auto src = [n1,n2](size_t j) { return (j%n1)*n2 + j/n1; };
-  vector<size_t> leaders;  // smallest index of every cycle of length > 1
+  vector<size_t> leaders;  // smallest index of each cycle that needs work
   for (size_t i=0; i<n; ++i)
     {
     size_t j=src(i);
     while (j>i) j=src(j);
-    if ((j==i) && (src(i)!=i)) leaders.push_back(i);
+    if ((j==i) && (transform_rows || (src(i)!=i))) leaders.push_back(i);
+    }
+  if (transform_rows)
+    {
+    // The other axis is contiguous. Transform each source row into its
+    // final position, saving the first row before overwriting it.
+    const size_t cols = out.shape(1-axis);
+    const auto plan = get_plan<pocketfft_c<T>>(cols, true);
+    auto row = [&](size_t j) { return out.data()+ptrdiff_t(j)*so; };
+    execDynamic(leaders.size(), nthreads, 1, [&](Scheduler &sched)
+      {
+      aligned_array<Cmplx<T>> saved(cols), work(plan->bufsize());
+      while (auto rng=sched.getNext())
+        for (auto c=rng.lo; c<rng.hi; ++c)
+          {
+          const size_t i0 = leaders[c];
+          size_t j = i0, s2 = src(j);
+          if (s2==i0)
+            {
+            plan->exec_oop(row(j), row(j), work.data(), T(1), forward);
+            continue;
+            }
+          copy_n(row(i0), cols, saved.data());
+          for (; s2!=i0; j=s2, s2=src(j))
+            plan->exec_oop(row(s2), row(j), work.data(), T(1), forward);
+          plan->exec_oop(saved.data(), row(j), work.data(), T(1), forward);
+          }
+      });
+    return;
     }
   shape_t shpp;
   auto strp = out.stride();
@@ -1201,7 +1247,7 @@ template<bool r2c, typename T, typename Tin, typename Tout> DUCC0_NOINLINE void 
       util::trace_line("  lines: "+((n_simul==1) ? string("one at a time") : "SIMD over "
         +to_string(n_simul))+", "+to_string(n_bunch)+" per bunch, "
         +to_string(sched.num_threads())+" threads");
-    const bool direct=contiguous && (n_bunch==n_simul);
+    const bool direct=(r2c ? contiguous : (in.stride(axis)==1)) && (n_bunch==n_simul);
     // A rowwise plan handles the interleaved complex layout directly.
     // Use this for cache-sized batches. Streaming large arrays through
     // the direct kernel can cost more than packing. Require enough real
@@ -1235,6 +1281,26 @@ template<bool r2c, typename T, typename Tin, typename Tout> DUCC0_NOINLINE void 
       size_t dstr=st.data_stride();
       const auto &lplan = is_same_v<T2,T> ? *splan : *plan;
       if constexpr (!is_same_v<T2,T> && is_same_v<decltype(nvec),one_t>)
+        {
+        if constexpr (!r2c)
+          if ((n_bunch==n_simul) && !direct && it.uniform_i() && (it.unistride_i()==1))
+            {
+            // Each frequency is a contiguous vector of complex values.
+            // Load into registers and write the packed real input directly.
+            auto ptr=in.data();
+            dbuf[0]=vload<T2>(ptr+it.iofs(0)).r*fct;
+            const T fi=forward ? -fct : fct;
+            for (size_t i=1, k=1; i<len-1; i+=2, ++k)
+              {
+              const auto val=vload<T2>(ptr+it.iofs(k));
+              dbuf[i]=val.r*fct;
+              dbuf[i+1]=val.i*fi;
+              }
+            if (!(len&1)) dbuf[len-1]=vload<T2>(ptr+it.iofs(len/2)).r*fct;
+            auto res=lplan.exec(dbuf, tbuf, T(1), false);
+            copy_output(it, res, out);
+            return;
+            }
         if (direct)
           {
           // The public complex array is std::complex<T>, whose real/imaginary
@@ -1260,6 +1326,7 @@ template<bool r2c, typename T, typename Tin, typename Tout> DUCC0_NOINLINE void 
             }
           return;
           }
+        }
       auto cbuf = direct ? nullptr : reinterpret_cast<Cmplx<T2> *>(dbuf+len+(len&1));
       if constexpr (r2c)
         {
@@ -1446,6 +1513,17 @@ void binary_real_scaled(const In *src, T *dst, size_t n, size_t stride, T fct)
   else binary_real_pass<true>(src, dst, n, stride, fct);
   }
 
+template<typename In, typename Out> bool dense_arrays_disjoint(
+  const cfmav<In> &in, const vfmav<Out> &out)
+  {
+  if (!in.contiguous() || !out.contiguous()) return false;
+  const auto src=reinterpret_cast<uintptr_t>(in.data());
+  const auto dst=reinterpret_cast<uintptr_t>(out.data());
+  if (in.size()>numeric_limits<uintptr_t>::max()/sizeof(In)
+      || out.size()>numeric_limits<uintptr_t>::max()/sizeof(Out)) return false;
+  return src<=dst ? dst-src>=in.size()*sizeof(In) : src-dst>=out.size()*sizeof(Out);
+  }
+
 template<typename In, typename Out> size_t binary_real_volume(
   const cfmav<In> &in, const vfmav<Out> &out, const shape_t &axes,
   size_t nthreads)
@@ -1457,14 +1535,7 @@ template<typename In, typename Out> size_t binary_real_volume(
   const size_t first=in.ndim()-axes.size();
   for (auto ax : axes)
     if (ax<first || in.shape(ax)!=2 || out.shape(ax)!=2) return 0;
-  if (!in.contiguous() || !out.contiguous()) return 0;
-
-  const auto src=reinterpret_cast<uintptr_t>(in.data());
-  const auto dst=reinterpret_cast<uintptr_t>(out.data());
-  if (in.size()>numeric_limits<uintptr_t>::max()/sizeof(In)
-      || out.size()>numeric_limits<uintptr_t>::max()/sizeof(Out)) return 0;
-  if (src<=dst ? dst-src<in.size()*sizeof(In) : src-dst<out.size()*sizeof(Out))
-    return 0;
+  if (!dense_arrays_disjoint(in, out)) return 0;
   return size_t(1)<<axes.size();
   }
 
@@ -1502,6 +1573,29 @@ template<typename T> DUCC0_NOINLINE void binary_c2r(const cfmav<complex<T>> &in,
     for (size_t i=1; i+1<axes.size(); ++i)
       binary_real_pass<false>(dst, dst, volume, in.stride(axes[i]), T(1));
     binary_real_scaled(dst, dst, volume, in.stride(axes.back()), fct);
+    }
+  }
+
+// The leading dimension is independent of both transforms. Finish each plane
+// while its complex intermediate is still local, reusing one scratch plane.
+template<typename T> DUCC0_NOINLINE void c2r_planes(const cfmav<complex<T>> &in,
+  const vfmav<T> &out, bool forward, T fct)
+  {
+  using C = Cmplx<T>;
+  const size_t rows=in.shape(1);
+  const fmav_info src_info({rows, in.shape(2)});
+  const fmav_info dst_info({rows, out.shape(2)});
+  const auto *src=reinterpret_cast<const C *>(in.data());
+  auto *dst=out.data();
+  auto tmp=vfmav<C>::build_noncritical(src_info.shape(), UNINITIALIZED);
+  auto plan=get_plan<pocketfft_c<T>>(rows, false);
+  auto vplan=get_plan<pocketfft_c<T>>(rows, true);
+  if (util::trace()) util::trace_line("c2r: reuse one complex scratch plane");
+  for (size_t plane=0; plane<in.shape(0); ++plane)
+    {
+    general_axis(cfmav<C>(src+plane*src_info.size(), src_info), tmp,
+      0, *plan, *vplan, T(1), 1, ExecC2C{forward});
+    general_c2r(tmp, vfmav<T>(dst+plane*dst_info.size(), dst_info), 1, forward, fct, 1);
     }
   }
 
@@ -1684,6 +1778,12 @@ template<typename T> DUCC0_NOINLINE void c2r(const cfmav<complex<T>> &in,
     vfmav<complex<T>> in2(const_cast<complex<T> *>(in.data()), in.shape(), in.stride());
     return c2r_mut(in2, out, axes, forward, fct, nthreads);
     }
+  // Use plane-sized scratch for large batches. Keep small planes together to
+  // amortize setup and keep the SIMD groups full across plane boundaries.
+  if (nthreads==1 && in.ndim()==3 && axes.size()==2 && axes[0]==1 && axes[1]==2
+      && in.shape(0)>1 && in.size()/in.shape(0)>=16384/sizeof(complex<T>)
+      && in.size()>cache_info().l2/sizeof(complex<T>) && dense_arrays_disjoint(in, out))
+    return c2r_planes(in, out, forward, fct);
   auto atmp(vfmav<complex<T>>::build_noncritical(in.shape(), PAGE_IN(nthreads)));
   auto newaxes = shape_t{axes.begin(), --axes.end()};
   c2c(in, atmp, newaxes, forward, T(1), nthreads);
