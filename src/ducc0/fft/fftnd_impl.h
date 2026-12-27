@@ -58,11 +58,13 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <stdexcept>
 #include <memory>
+#include <limits>
 #include <tuple>
 #include <vector>
 #include <complex>
@@ -1409,6 +1411,100 @@ template<typename Tfs> class cfftp_fourstep: public cfftpass<Tfs>
       }
   };
 
+
+// A 2-point DFT is the same sum/difference in either direction. A
+// tensor of such axes therefore needs only real butterflies, even for
+// complex-to-real: the imaginary component makes no contribution to any
+// real output when all transformed lengths are 2.
+template<typename T> T binary_real(T x) { return x; }
+template<typename T> T binary_real(const complex<T> &x) { return x.real(); }
+
+template<bool scaled, typename In, typename T>
+void binary_real_pass(const In *src, T *dst, size_t n, size_t stride, T fct)
+  {
+  for (size_t base=0; base<n; base+=2*stride)
+    for (size_t i=base; i<base+stride; ++i)
+      {
+      const auto a=binary_real(src[i]), b=binary_real(src[i+stride]);
+      if constexpr (scaled)
+        {
+        dst[i]=(a+b)*fct;
+        dst[i+stride]=(a-b)*fct;
+        }
+      else
+        {
+        dst[i]=a+b;
+        dst[i+stride]=a-b;
+        }
+      }
+  }
+
+template<typename In, typename T>
+void binary_real_scaled(const In *src, T *dst, size_t n, size_t stride, T fct)
+  {
+  if (fct==T(1)) binary_real_pass<false>(src, dst, n, stride, fct);
+  else binary_real_pass<true>(src, dst, n, stride, fct);
+  }
+
+template<typename In, typename Out> size_t binary_real_volume(
+  const cfmav<In> &in, const vfmav<Out> &out, const shape_t &axes,
+  size_t nthreads)
+  {
+  // The caller has already checked the axes and the shapes. Retain the
+  // original driver for multithreading, strided layouts and overlap.
+  if (nthreads!=1 || in.shape(axes.back())!=2 || out.shape(axes.back())!=2) return 0;
+  if (axes.size()>=numeric_limits<size_t>::digits) return 0;
+  const size_t first=in.ndim()-axes.size();
+  for (auto ax : axes)
+    if (ax<first || in.shape(ax)!=2 || out.shape(ax)!=2) return 0;
+  if (!in.contiguous() || !out.contiguous()) return 0;
+
+  const auto src=reinterpret_cast<uintptr_t>(in.data());
+  const auto dst=reinterpret_cast<uintptr_t>(out.data());
+  if (in.size()>numeric_limits<uintptr_t>::max()/sizeof(In)
+      || out.size()>numeric_limits<uintptr_t>::max()/sizeof(Out)) return 0;
+  if (src<=dst ? dst-src<in.size()*sizeof(In) : src-dst<out.size()*sizeof(Out))
+    return 0;
+  return size_t(1)<<axes.size();
+  }
+
+template<typename T> DUCC0_NOINLINE void binary_r2c(const cfmav<T> &in,
+  const vfmav<complex<T>> &out, const shape_t &axes, size_t volume, T fct)
+  {
+  if (util::trace()) util::trace_line("r2c: contiguous binary axes");
+  const size_t stride=in.stride(axes.back());
+  for (size_t base=0; base<in.size(); base+=volume)
+    {
+    // std::complex<T> arrays expose adjacent real/imaginary scalars.
+    // Reuse the first half of each output tensor for real scratch, then
+    // expand from high to low so unread values are never overwritten.
+    auto *dst=reinterpret_cast<T *>(out.data()+base);
+    binary_real_scaled(in.data()+base, dst, volume, stride, fct);
+    for (size_t i=0; i+1<axes.size(); ++i)
+      binary_real_pass<false>(dst, dst, volume, in.stride(axes[i]), T(1));
+    for (size_t i=volume; i-- > 0;)
+      {
+      const auto value=dst[i];
+      dst[2*i]=value;
+      dst[2*i+1]=T(0);
+      }
+    }
+  }
+
+template<typename T> DUCC0_NOINLINE void binary_c2r(const cfmav<complex<T>> &in,
+  const vfmav<T> &out, const shape_t &axes, size_t volume, T fct)
+  {
+  if (util::trace()) util::trace_line("c2r: contiguous binary axes");
+  for (size_t base=0; base<in.size(); base+=volume)
+    {
+    auto *dst=out.data()+base;
+    binary_real_pass<false>(in.data()+base, dst, volume, in.stride(axes[0]), T(1));
+    for (size_t i=1; i+1<axes.size(); ++i)
+      binary_real_pass<false>(dst, dst, volume, in.stride(axes[i]), T(1));
+    binary_real_scaled(dst, dst, volume, in.stride(axes.back()), fct);
+    }
+  }
+
 } // unnamed namespace
 
 template<typename T> DUCC0_NOINLINE void c2c(const cfmav<complex<T>> &in,
@@ -1472,6 +1568,8 @@ template<typename T> DUCC0_NOINLINE void r2c(const cfmav<T> &in,
   bool inplace = in.data() == reinterpret_cast<const T*>(out.data());
   util::sanity_check_cr(out, in, inplace, axes);
   if (in.size()==0) return;
+  if (auto volume=binary_real_volume(in, out, axes, nthreads))
+    return binary_r2c(in, out, axes, volume, fct);
   r2c(in, out, axes.back(), forward, fct, nthreads);
 
   auto newaxes = shape_t{axes.begin(), --axes.end()};
@@ -1511,6 +1609,8 @@ template<typename T> DUCC0_NOINLINE void c2r(const cfmav<complex<T>> &in,
   bool inplace = reinterpret_cast<const T*>(in.data()) == out.data();
   util::sanity_check_cr(in, out, inplace, axes);
   if (in.size()==0) return;
+  if (auto volume=binary_real_volume(in, out, axes, nthreads))
+    return binary_c2r(in, out, axes, volume, fct);
   if (inplace)  // OK, we can overwrite the complex array after all
     {
     vfmav<complex<T>> in2(const_cast<complex<T> *>(in.data()), in.shape(), in.stride());

@@ -556,3 +556,69 @@ def test_odd_prime_real_fft(dtype, length):
                            forward=forward, out=restored) is restored
             _assert_close(restored, expected, 10*tol[dtype])
     np.testing.assert_array_equal(samples, reference_input)
+
+
+@pmp("dtype", [np.float32, np.float64])
+@pmp("shape,axes", [
+    ((2, 2, 2), (0, 1, 2)),
+    ((3, 2, 2, 2, 2), (2, 4, 1, 3)),
+    ((5, 2, 2, 2, 2, 2, 2), (-6, -5, -4, -3, -2, -1)),
+    ((2, 3, 2), (0, 2)),
+    ((3, 2, 3, 2), (1, 2, 3)),
+])
+def test_real_fft_binary_axes(dtype, shape, axes):
+    rng = np.random.default_rng(61201)
+    samples = rng.standard_normal(shape).astype(dtype)
+    real = samples.astype(np.float64)
+    complex_data = (real + 1j*rng.standard_normal(shape)).astype(ctype[dtype])
+    spectrum = np.empty_like(complex_data)
+    restored = np.empty_like(samples)
+    saved_complex = complex_data.copy()
+    for inorm, norm in enumerate(("backward", "ortho", "forward")):
+        for forward in (True, False):
+            expected = np.fft.rfftn(real, axes=axes, norm=norm)
+            if not forward:
+                expected = expected.conj()
+            assert fft.r2c(samples, axes=axes, inorm=inorm, forward=forward,
+                           out=spectrum, nthreads=1) is spectrum
+            _assert_close(spectrum, expected, 8*tol[dtype])
+            reference = complex_data.astype(np.complex128)
+            if forward:
+                reference = reference.conj()
+            expected = np.fft.irfftn(reference, s=tuple(shape[axis] for axis in axes),
+                                     axes=axes, norm=("forward", "ortho", "backward")[inorm])
+            assert fft.c2r(complex_data, axes=axes, lastsize=2, inorm=inorm,
+                           forward=forward, out=restored, nthreads=1) is restored
+            _assert_close(restored, expected, 8*tol[dtype])
+    np.testing.assert_array_equal(samples, real)
+    np.testing.assert_array_equal(complex_data, saved_complex)
+
+
+@pmp("dtype", [np.float32, np.float64])
+def test_real_fft_binary_axes_padded_alias(dtype):
+    rng = np.random.default_rng(661)
+    spectrum = np.empty((5, 2, 2, 2), dtype=ctype[dtype])
+    samples = spectrum.view(dtype)[..., :2]
+    samples[...] = rng.standard_normal(samples.shape)
+    reference = samples.astype(np.float64)
+    axes = (1, 2, 3)
+    expected = np.fft.rfftn(reference, axes=axes)
+    assert fft.r2c(samples, axes=axes, out=spectrum) is spectrum
+    _assert_close(spectrum, expected, 8*tol[dtype])
+    assert fft.c2r(spectrum, axes=axes, lastsize=2, forward=False, inorm=2,
+                   out=samples) is samples
+    _assert_close(samples, reference, 8*tol[dtype])
+
+
+@pmp("dtype", [np.float32, np.float64])
+def test_real_fft_binary_spectrum_odd_output(dtype):
+    rng = np.random.default_rng(511)
+    shape = (2, 2, 3)
+    axes = (0, 1, 2)
+    spectrum = (rng.normal(size=(2, 2, 2)) + 1j*rng.normal(size=(2, 2, 2))).astype(ctype[dtype])
+    expected = np.fft.irfftn(spectrum.astype(np.complex128), s=shape, axes=axes)
+    out = np.empty(shape, dtype=dtype)
+    for nthreads in (1, 2):
+        assert fft.c2r(spectrum, axes=axes, lastsize=3, forward=False, inorm=2,
+                       out=out, nthreads=nthreads) is out
+        _assert_close(out, expected, 8*tol[dtype])
