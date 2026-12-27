@@ -1493,15 +1493,20 @@ template<typename T> DUCC0_NOINLINE void dst(const cfmav<T> &in, const vfmav<T> 
 namespace {
 
 // Check spans before any worker starts writing, including negative strides.
-template<typename T, size_t M> void check_window_storage(
-  const cmav<T,1> &a, const vmav<T,M> &out)
+template<typename T, size_t N, size_t M> void check_window_storage(
+  const cmav<T,N> &a, const vmav<T,M> &out)
   {
   auto dst = reinterpret_cast<uintptr_t>(out.data());
   MR_assert(out.contiguous(), "out must be C-contiguous");
   MR_assert((dst%alignof(T)==0) && (reinterpret_cast<uintptr_t>(a.data())%alignof(T)==0),
     "unaligned array");
-  ptrdiff_t first=0, last=ptrdiff_t(a.size()-1)*a.stride(0);
-  if (last<0) swap(first,last);
+  ptrdiff_t first=0, last=0;
+  for (size_t i=0; i<N; ++i)
+    {
+    auto offset=ptrdiff_t(a.shape(i)-1)*a.stride(i);
+    if (offset<0) first+=offset;
+    else last+=offset;
+    }
   MR_assert((reinterpret_cast<uintptr_t>(a.data()+last)+sizeof(T)<=dst)
          || (dst+out.size()*sizeof(T)<=reinterpret_cast<uintptr_t>(a.data()+first)),
     "output overlaps input");
@@ -1694,6 +1699,200 @@ template<typename T> DUCC0_NOINLINE void welch_density(const cmav<T,1> &in,
   A scale=A(1)/energy/A(count)/A(fs);
   for (size_t k=0; k<bins; ++k)
     out(k)=T(sums[k]*scale*((k>0 && k<=(n-1)/2) ? 2 : 1));
+  }
+
+namespace {
+
+// On interleaved data each lane reads one channel. On contiguous data
+// transpose a block of adjacent frames. The last vector may be partial.
+template<typename T, typename Scalar, typename Batch> void spectral_batches(
+  const cmav<T,2> &in, const cmav<T,1> &window, size_t hop, size_t count,
+  size_t nthreads, bool allow_simd, const Scalar &scalar, const Batch &batch)
+  {
+  const auto nc=in.shape(0), n=window.size();
+  const auto sc=in.stride(0), si=in.stride(1);
+  const auto nt=adjust_nthreads(nthreads);
+  auto single = [&](size_t c)
+    { scalar(c, cmav<T,1>(in.data()+ptrdiff_t(c)*sc, {in.shape(1)}, {si})); };
+
+  constexpr auto vl=fft1d_max_simdlen<T>;
+  if constexpr ((vl>1) && simd_exists<T,vl>)
+    {
+    using V=add_vec_t<T,vl>;
+    const bool interleaved=(sc==1) && (nc>=vl);
+    // Keep the vector FFT workspace bounded. On longer transforms or
+    // awkward factors the single-frame plan can be faster.
+    constexpr size_t limit=128*1024/sizeof(V);
+    if (allow_simd && (n>=vl) && !(n&1) && (n<=limit/2)
+        && (interleaved || ((si==1) && (count>=vl)))
+        && (util1d::good_size_real(n)==n))
+      {
+      auto plan=get_plan<pocketfft_r<T>>(n, false);
+      if (n+plan->bufsize()<=min(limit,cache_info().l2/sizeof(V)))
+        {
+        const size_t channels=interleaved ? vl : 1;
+        const size_t step=interleaved ? 1 : vl;
+        const size_t groups=1+(nc-1)/channels;
+        execParallel(groups, min(nt,groups), [&](size_t lo, size_t hi)
+          {
+          aligned_array<V> work(n+plan->bufsize());
+          for (size_t g=lo; g<hi; ++g)
+            {
+            const auto c=g*channels;
+            if (nc-c<channels)
+              {
+              for (size_t i=c; i<nc; ++i) single(i);
+              break;
+              }
+            auto start=in.data()+ptrdiff_t(c)*sc;
+            auto transform = [&](size_t j)
+              {
+              auto x=start+ptrdiff_t(j*hop)*si;
+              if (interleaved)
+                for (size_t k=0; k<n; ++k)
+                  work[k]=loadu<V>(x+ptrdiff_t(k)*si)*V(window(k));
+              else
+                {
+                array<const T *,vl> src;
+                for (size_t i=0; i<vl; ++i)
+                  src[i]=x+min(i,count-1-j)*hop;
+                size_t k=0;
+                for (; k+vl<=n; k+=vl)
+                  {
+                  array<V,vl> block;
+                  for (size_t i=0; i<vl; ++i) block[i]=loadu<V>(src[i]+k);
+                  DUCC0_NAMESPACE::transpose(block);
+                  for (size_t i=0; i<vl; ++i) work[k+i]=block[i]*V(window(k+i));
+                  }
+                for (; k<n; ++k)
+                  for (size_t i=0; i<vl; ++i) work[k][i]=src[i][k]*window(k);
+                }
+              return plan->exec(work.data(), work.data()+n, T(1), true);
+              };
+            batch(c, channels, step, transform);
+            }
+          });
+        return;
+        }
+      }
+    }
+  execParallel(nc, min(nt,nc), [&](size_t lo, size_t hi)
+    { for (size_t c=lo; c<hi; ++c) single(c); });
+  }
+
+}
+
+template<typename T> void PowerFilterBank<T>::apply(const cmav<T,2> &in,
+  const cmav<T,1> &window, size_t hop, const vmav<T,3> &out, double log_floor,
+  size_t nthreads) const
+  {
+  const auto nc=in.shape(0), n=window.size(), bands=nbands();
+  const auto count=window_count<T>(in.shape(1), n, hop);
+  MR_assert(nc>0, "need at least one channel");
+  MR_assert(bins==n/2+1, "bad filter shape");
+  MR_assert(count<=size_t(PTRDIFF_MAX)/sizeof(T)/bands/nc, "output too large");
+  MR_assert(out.shape(0)==nc && out.shape(1)==count && out.shape(2)==bands,
+    "bad output shape");
+  MR_assert(finite_spectral_parameter(log_floor) && log_floor>=0.
+    && log_floor<=numeric_limits<T>::max() && (log_floor==0. || T(log_floor)>0),
+    "bad log floor");
+  if (count==0) return;
+  check_window_storage(in, out);
+  check_window_storage(window, out);
+
+  // Prefer contiguous dot products for dense matrices. Typical mel
+  // banks touch two bands per bin, with some slack for wider filters.
+  spectral_batches(in, window, hop, count, nthreads, weights.size()/bins<8,
+    [&](size_t c, const cmav<T,1> &x)
+      {
+      vmav<T,2> y(out.data()+c*count*bands, {count,bands});
+      apply(x, window, hop, y, log_floor, 1);
+      },
+    [&](size_t c, size_t channels, size_t step, const auto &transform)
+      {
+      const size_t stride=(channels==1) ? bands : count*bands;
+      for (size_t j=0; j<count; j+=step)
+        {
+        auto v=transform(j);
+        using V=decay_t<decltype(*v)>;
+        v[0]*=v[0];
+        for (size_t k=1; k<n/2; ++k)
+          v[k]=v[2*k-1]*v[2*k-1]+v[2*k]*v[2*k];
+        v[n/2]=v[n-1]*v[n-1];
+        auto row=out.data()+(c*count+j)*bands;
+        auto lanes=channels*min(step,count-j);
+        size_t pos=0;
+        for (size_t b=0; b<bands; ++b)
+          {
+          auto r=ranges[b];
+          V sum(T(0));
+          for (size_t k=r.first; k<r.end; ++k) sum+=v[k]*V(weights[pos++]);
+          for (size_t i=0; i<lanes; ++i) row[i*stride+b]=sum[i];
+          }
+        }
+      if (log_floor>0)
+        {
+        auto p=out.data()+c*count*bands;
+        for (size_t i=0; i<channels*count*bands; ++i) p[i]=log(max(p[i],T(log_floor)));
+        }
+      });
+  }
+
+template<typename T> DUCC0_NOINLINE void welch_density(const cmav<T,2> &in,
+  const cmav<T,1> &window, size_t hop, double fs, const vmav<T,2> &out,
+  bool detrend, size_t nthreads)
+  {
+  using A=power_acc_t<T>;
+  const auto nc=in.shape(0), n=window.size(), bins=n/2+1;
+  const auto count=window_count<T>(in.shape(1), n, hop);
+  MR_assert(nc>0, "need at least one channel");
+  MR_assert(nc<=size_t(PTRDIFF_MAX)/sizeof(T)/bins, "output too large");
+  MR_assert(count>0, "need at least one complete frame");
+  MR_assert(finite_spectral_parameter(fs) && fs>0, "bad sample rate");
+  MR_assert(out.shape(0)==nc && out.shape(1)==bins, "bad output shape");
+  check_window_storage(in, out);
+  check_window_storage(window, out);
+  A energy=0;
+  for (size_t k=0; k<n; ++k) energy+=A(window(k))*window(k);
+  MR_assert(energy>0, "zero window energy");
+  const A scale=A(1)/energy/A(count)/A(fs);
+  spectral_batches(in, window, hop, count, nthreads, !detrend,
+    [&](size_t c, const cmav<T,1> &x)
+      {
+      vmav<T,1> y(out.data()+c*bins, {bins});
+      welch_density(x, window, hop, fs, y, detrend, 1);
+      },
+    [&](size_t c, size_t channels, size_t step, const auto &transform)
+      {
+      // Keep one sum per lane. Widen float inputs before squaring, even
+      // when the final density would be small enough for single precision.
+      constexpr auto vl=fft1d_max_simdlen<T>;
+      vector<array<A,vl>> sums(bins);
+      for (size_t j=0; j<count; j+=step)
+        {
+        auto v=transform(j);
+        // The last block repeats its last frame in any unused lanes.
+        // Clear only these before accumulating full-width vectors.
+        if (count-j<step)
+          for (size_t k=0; k<n; ++k)
+            for (size_t i=count-j; i<vl; ++i) v[k][i]=T(0);
+        for (size_t i=0; i<vl; ++i)
+          {
+          sums[0][i]+=A(v[0][i])*v[0][i];
+          sums[bins-1][i]+=A(v[n-1][i])*v[n-1][i];
+          }
+        for (size_t k=1; k<n/2; ++k)
+          for (size_t i=0; i<vl; ++i)
+            sums[k][i]+=A(v[2*k-1][i])*v[2*k-1][i]+A(v[2*k][i])*v[2*k][i];
+        }
+      for (size_t k=0; k<bins; ++k)
+        for (size_t i=0; i<channels; ++i)
+          {
+          auto sum=sums[k][i];
+          for (size_t r=1; r<step; ++r) sum+=sums[k][r];
+          out(c+i,k)=T(sum*scale*((k>0 && k<n/2) ? 2 : 1));
+          }
+      });
   }
 
 template<typename T> DUCC0_NOINLINE void windowed_spectrum(const cmav<T,1> &in,

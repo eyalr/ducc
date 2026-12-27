@@ -1174,6 +1174,9 @@ template<typename T> class PowerFilterBank
     size_t nbands() const { return ranges.size(); }
     void apply(const cmav<T,1> &in, const cmav<T,1> &window, size_t hop,
       const vmav<T,2> &out, double log_floor=0., size_t nthreads=1) const;
+    /// Independent signals (channels, samples) to (channels, frames, bands).
+    void apply(const cmav<T,2> &in, const cmav<T,1> &window, size_t hop,
+      const vmav<T,3> &out, double log_floor=0., size_t nthreads=1) const;
   };
 
 /// One-sided mean Welch density, normalized by fs and window energy.
@@ -1182,6 +1185,11 @@ template<typename T> class PowerFilterBank
  *  and disjoint from both inputs. At least one complete frame is required. */
 template<typename T> DUCC0_NOINLINE void welch_density(const cmav<T,1> &in,
   const cmav<T,1> &window, size_t hop, double fs, const vmav<T,1> &out,
+  bool detrend=false, size_t nthreads=1);
+
+/// One Welch density per channel, from (channels, samples) to (channels, bins).
+template<typename T> DUCC0_NOINLINE void welch_density(const cmav<T,2> &in,
+  const cmav<T,1> &window, size_t hop, double fs, const vmav<T,2> &out,
   bool detrend=false, size_t nthreads=1);
 
 /// Convolution and zero-padding/truncation along one axis

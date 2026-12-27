@@ -743,3 +743,77 @@ def test_windowed_bandpower_snapshot():
         filters[2, 1] = bad
         with pytest.raises(RuntimeError):
             fft.PowerFilterBank(filters)
+
+
+@pmp("n,hop", [(1, 1), (15, 7), (64, 9), (100, 25), (257, 32), (400, 160)])
+@pmp("dtype", dtypes)
+@pmp("nthreads", [1, 2])
+def test_welch_density_and_windowed_bandpower_batch(n, hop, dtype, nthreads):
+    rng = np.random.default_rng(13742)
+    w = rng.uniform(.1, .9, n).astype(dtype)[::-1]
+    x = rng.normal(size=(17, n+18*hop+hop//2)).astype(dtype)
+    bank = np.zeros((n//2+1, 6), dtype=dtype)
+    bank[np.arange(len(bank)), np.arange(len(bank)) % 5] = 1
+    bank = bank[::-1]
+    plan = fft.PowerFilterBank(bank)
+    for a in (x, np.asfortranarray(x), x[::-1, ::-1], x[::3, ::2],
+              np.broadcast_to(x[:1], (3, x.shape[1])), x[:1], x[:, :n]):
+        a.flags.writeable = False
+        frames = np.lib.stride_tricks.sliding_window_view(a, n, axis=1)[:, ::hop]
+        for detrend in (False, True):
+            data = frames
+            if detrend:
+                data = frames - frames.mean(axis=-1, keepdims=True)
+            p = abs(fft.r2c(data*w, axes=(-1,)))**2
+            expected = p.mean(axis=1)/(8000*np.dot(w, w))
+            expected[:, 1:(n+1)//2] *= 2
+            out = np.empty_like(expected)
+            got = fft.welch_density(a, w, hop, fs=8000., detrend=detrend,
+                                    nthreads=nthreads, out=out)
+            assert got is out and got.dtype == dtype
+            if np.any(expected):
+                assert l2error(expected, got) < 50*tol[dtype]
+            else:
+                assert np.all(got == 0)
+            if not detrend:
+                ref = p @ bank
+                y = np.empty_like(ref)
+                assert plan.apply(a, w, hop, out=y, nthreads=nthreads) is y
+                assert l2error(ref, y) < 50*tol[dtype]
+                logy = plan.apply(a, w, hop, log_floor=.1, nthreads=nthreads)
+                assert_allclose(logy, np.log(np.maximum(y, dtype(.1))),
+                                rtol=10*tol[dtype], atol=10*tol[dtype])
+
+
+def test_welch_density_and_windowed_bandpower_batch_edges():
+    w = np.ones(8)
+    a = np.arange(64.).reshape(4, 16)
+    f = fft.PowerFilterBank(np.ones((5, 2))).apply
+    assert f(a[:, :7], w, 4).shape == (4, 0, 2)
+    assert_allclose(f(a, w, 4, nthreads=0), np.stack([f(row, w, 4) for row in a]))
+    g = fft.welch_density
+    for method, shape in [(lambda x, w, out: f(x, w, 4, out=out), (4, 3, 2)),
+                          (lambda x, w, out: g(x, w, 4, 12., out=out), (4, 5))]:
+        buf = np.ones(64)
+        bad = np.empty(shape)
+        bad.flags.writeable = False
+        for dst in (bad, np.empty(shape, 'f'), np.empty(shape[:-1]),
+                    np.empty(shape)[..., ::-1], a.ravel()[-np.prod(shape):].reshape(shape)):
+            with pytest.raises((TypeError, RuntimeError, ValueError)):
+                method(a[::-1, ::-1], w, dst)
+        with pytest.raises(RuntimeError):
+            method(a, buf[:8], buf[:np.prod(shape)].reshape(shape))
+        for x in (a[:0], a[:, :, None]):
+            with pytest.raises(RuntimeError):
+                method(x, w, None)
+    with pytest.raises(RuntimeError):
+        g(a[:, :7], w, 1, 8000)
+    with pytest.raises(RuntimeError):
+        g(a, w*0, 1, 8000)
+    with pytest.raises(RuntimeError):
+        g(a, w, 1, np.nan)
+    with pytest.raises(RuntimeError):
+        f(a, w, 1, log_floor=-1)
+    # Squaring in float would overflow before the sample rate normalization.
+    p = g(np.full((4, 2048), 1.e19, 'f'), np.ones(64, 'f'), 16, 65536.)
+    assert_allclose(p[:, 0], 1.e38*64/65536, rtol=1.e-6)

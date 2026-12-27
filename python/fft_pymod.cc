@@ -474,10 +474,24 @@ class PyPowerFilterBank
       const CNpArr &in, const CNpArr &window, size_t hop, double log_floor,
       const OptNpArr &out_, size_t nthreads)
       {
-      auto a=to_cmav<T,1>(in, "a");
       auto w=to_cmav<T,1>(window, "window");
-      auto count=detail_fft::window_count<T>(a.size(), w.size(), hop);
       MR_assert(bank.nbins()==w.size()/2+1, "bad filter shape");
+      if (in.ndim()==2)
+        {
+        auto a=to_cmav<T,2>(in, "a");
+        auto count=detail_fft::window_count<T>(a.shape(1), w.size(), hop);
+        auto nc=a.shape(0);
+        MR_assert(nc>0, "need at least one channel");
+        MR_assert(count<=size_t(PTRDIFF_MAX)/sizeof(T)/bank.nbands()/nc, "output too large");
+        auto [out, res]=get_OptNpArr_and_vmav<T,3>(out_, {nc,count,bank.nbands()}, "out");
+        {
+        py::gil_scoped_release release;
+        bank.apply(a, w, hop, res, log_floor, nthreads);
+        }
+        return out;
+        }
+      auto a=to_cmav<T,1>(in, "a");
+      auto count=detail_fft::window_count<T>(a.size(), w.size(), hop);
       MR_assert(count<=size_t(PTRDIFF_MAX)/sizeof(T)/bank.nbands(), "output too large");
       auto [out, res]=get_OptNpArr_and_vmav<T,2>(out_, {count,bank.nbands()}, "out");
       {
@@ -509,8 +523,23 @@ template<typename T> static NpArr welch_density_internal(const CNpArr &in,
   const CNpArr &window, size_t hop, double fs, bool detrend,
   const OptNpArr &out_, size_t nthreads)
   {
-  auto a = to_cmav<T,1>(in, "a");
   auto w = to_cmav<T,1>(window, "window");
+  if (in.ndim()==2)
+    {
+    auto a=to_cmav<T,2>(in, "a");
+    auto nc=a.shape(0), bins=w.size()/2+1;
+    MR_assert(nc>0, "need at least one channel");
+    MR_assert(detail_fft::window_count<T>(a.shape(1), w.size(), hop)>0,
+      "need at least one complete frame");
+    MR_assert(nc<=size_t(PTRDIFF_MAX)/sizeof(T)/bins, "output too large");
+    auto [out, res]=get_OptNpArr_and_vmav<T,2>(out_, {nc,bins}, "out");
+    {
+    py::gil_scoped_release release;
+    DUCC0_NAMESPACE::welch_density(a, w, hop, fs, res, detrend, nthreads);
+    }
+    return out;
+    }
+  auto a = to_cmav<T,1>(in, "a");
   MR_assert(detail_fft::window_count<T>(a.size(), w.size(), hop)>0,
     "need at least one complete frame");
   auto [out, res] = get_OptNpArr_and_vmav<T,1>(out_, {w.size()/2+1}, "out");
@@ -966,26 +995,31 @@ numpy.ndarray (same shape and data type as `a`)
 
 const char *power_filter_apply_DS = R"""(Project complete frames directly onto a power filter bank.
 
-a and window are one-dimensional real floating-point arrays. hop is the
+a is a real array of shape (samples,) or (channels, samples), with at least
+one channel. window is one-dimensional. hop is the
 positive number of samples between frame starts. The bank must have len(window)//2+1 rows.
 All arrays must have the same dtype as the filters. With log_floor=0, the result equals
 windowed_spectrum(a, window, hop, power=True) @ filters, up to rounding.
 A positive log_floor applies log(max(energy, log_floor)) elementwise.
 
-Return a real (frames, bands) array without bin doubling, normalization or
-padding. Optional out must match the result, be writable and C-contiguous
+Return (frames, bands) or (channels, frames, bands), without bin doubling,
+normalization or padding. Each channel is independent. Batched FFTs can
+round differently, especially near the log floor. Use float64 for quiet bands.
+Optional out must match the result, be writable and C-contiguous
 and not overlap the inputs. nthreads=0 uses the system default.
 )""";
 
 const char *welch_density_DS = R"""(Estimate one-sided power spectral density by averaging complete frames.
 
-a and window are one-dimensional real floating-point arrays of the same
-dtype. hop is the positive frame spacing in samples and fs is the positive
+a is a real array of shape (samples,) or (channels, samples), with at least
+one channel. window is one-dimensional with the same floating-point dtype.
+hop is the positive frame spacing in samples and fs is the positive
 sample rate. detrend=True subtracts each frame mean before windowing.
 There is no padding. At least one complete frame is required.
 
-Return len(window)//2+1 bins, normalized by fs times the window's squared
-norm. Interior bins are doubled. Optional out must match the result, be
+Return (bins,) or (channels, bins), with len(window)//2+1 bins per channel,
+normalized by fs times the window's squared norm. Interior bins are doubled.
+Batched FFTs can round differently. Optional out must match the result, be
 writable and C-contiguous and not overlap either input. nthreads=0 uses
 the system default. The reduction order can vary with the thread count.
 )""";
