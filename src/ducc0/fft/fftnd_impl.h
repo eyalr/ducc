@@ -1109,30 +1109,82 @@ struct ExecDcst
     }
   };
 
+// Convert between packed SIMD transforms and contiguous interleaved complex rows.
+template<bool r2c, DUCC0_SIMDLIKE V, typename T>
+DUCC0_NOINLINE void transpose_halfcomplex(conditional_t<r2c,const V *,V *> packed,
+  const array<conditional_t<r2c,T *,const T *>,V::size()> &rows,
+  size_t len, T fct, T fi)
+  {
+  constexpr size_t vlen=V::size();
+  const size_t end=len+(len&1);  // after the ordinary real/imaginary pairs
+  for (size_t lane=0; lane<vlen; ++lane)
+    if constexpr (r2c)
+      {
+      rows[lane][0]=packed[0][lane]*fct;
+      rows[lane][1]=T(0);
+      if (!(len&1))
+        {
+        rows[lane][len]=packed[len-1][lane]*fct;
+        rows[lane][len+1]=T(0);
+        }
+      }
+    else
+      {
+      packed[0][lane]=rows[lane][0]*fct;
+      if (!(len&1)) packed[len-1][lane]=rows[lane][len]*fct;
+      }
+  size_t i=2;
+  for (; i+vlen<=end; i+=vlen)
+    {
+    array<V,vlen> v;
+    if constexpr (r2c)
+      {
+      for (size_t k=0; k<vlen; ++k) v[k]=packed[i+k-1]*((k&1) ? fi : fct);
+      DUCC0_NAMESPACE::transpose(v);
+      for (size_t lane=0; lane<vlen; ++lane) storeu(v[lane], rows[lane]+i);
+      }
+    else
+      {
+      for (size_t lane=0; lane<vlen; ++lane) v[lane]=loadu<V>(rows[lane]+i);
+      DUCC0_NAMESPACE::transpose(v);
+      for (size_t k=0; k<vlen; ++k) packed[i+k-1]=v[k]*((k&1) ? fi : fct);
+      }
+    }
+  for (; i<end; ++i)
+    for (size_t lane=0; lane<vlen; ++lane)
+      if constexpr (r2c) rows[lane][i]=packed[i-1][lane]*((i&1) ? fi : fct);
+      else packed[i-1][lane]=rows[lane][i]*((i&1) ? fi : fct);
+  }
+
 /* r2c and c2r along one axis. Lines are gathered into buffers as in
    general_nd (SIMD over lv lines, at a critical stride in L2-sized tiles),
    and the halfcomplex <-> complex repacking happens in the buffers, so that
-   the copies use the fast paths of copy_input/copy_output. The data buffer of
-   a group holds the real line (len) followed by the complex line (lenc). */
+   the copies use the fast paths of copy_input/copy_output. Contiguous lines
+   repack directly between the real buffer and the complex array. */
 template<bool r2c, typename T, typename Tin, typename Tout> DUCC0_NOINLINE void general_r2c_c2r(
   const cfmav<Tin> &in, const vfmav<Tout> &out, size_t axis, bool forward, T fct,
   size_t nthreads)
   {
   size_t len = r2c ? in.shape(axis) : out.shape(axis), lenc=len/2+1;
-  auto plan = get_plan<pocketfft_r<T>>(len, in.ndim()==1, (in.ndim()==1) ? util::nthreads_1d(nthreads) : 1);
-  if ((in.ndim()==1) && (in.stride(0)==1) && (out.stride(0)==1))  // directly in numpy layout?
+  const bool onedim=in.ndim()==1;
+  const bool contiguous=(in.stride(axis)==1) && (out.stride(axis)==1);
+  const bool trace=util::trace();
+  auto splan=get_plan<pocketfft_r<T>>(len, true, onedim ? util::nthreads_1d(nthreads) : 1);
+  if (onedim && contiguous)  // directly in numpy layout?
     {
-    if (util::trace())
+    if (trace)
       util::trace_line(string(r2c ? "r2c" : "c2r")+" 1-D contiguous, length "+to_string(len)
-        +", "+to_string(nthreads)+" threads: "+plan->describe());
-    if constexpr (r2c) plan->exec_r2c(in.data(), out.data(), fct, forward);
-    else plan->exec_c2r(in.data(), out.data(), fct, forward);
+        +", "+to_string(nthreads)+" threads: "+splan->describe());
+    if constexpr (r2c) splan->exec_r2c(in.data(), out.data(), fct, forward);
+    else splan->exec_c2r(in.data(), out.data(), fct, forward);
     return;
     }
   size_t blen = len+(len&1)+2*lenc;  // even, so that the complex part has an integral stride
-  // the lines are walked as in general_axis: single lines on the vectorised plan
-  auto splan = (in.ndim()==1) ? plan : get_plan<pocketfft_r<T>>(len, true);
-  if (util::trace())
+  const bool rowwise=contiguous && splan->rowwise();
+  // Contiguous rowwise plans never use an across-line plan. Keep it for tracing.
+  auto plan=(onedim || (rowwise && !trace)) ? splan : get_plan<pocketfft_r<T>>(len, false);
+  const size_t nrows=in.size()/in.shape(axis);
+  if (trace)
     {
     string head = string(r2c ? "r2c " : "c2r ")+util::axis_info(in, out, axis)+":";
     util::trace_line((splan==plan) ? head+" "+plan->describe() : describe_tree(head,
@@ -1143,20 +1195,70 @@ template<bool r2c, typename T, typename Tin, typename Tout> DUCC0_NOINLINE void 
     size_t n_simul, n_bunch;
     tie(n_simul, n_bunch) = line_groups<T>(in, out, axis, len, sizeof(T), blen*sizeof(T),
       plan->bufsize()*sizeof(T), splan->rowwise(), sched.num_threads()>1);
-    if (util::trace() && (sched.thread_num()==0))
+    if (trace && (sched.thread_num()==0))
       util::trace_line("  lines: "+((n_simul==1) ? string("one at a time") : "SIMD over "
         +to_string(n_simul))+", "+to_string(n_bunch)+" per bunch, "
         +to_string(sched.num_threads())+" threads");
-    TmpStorage<T,T> storage(in.size()/in.shape(axis), blen, max(plan->bufsize(), splan->bufsize()),
-      (n_bunch+vlen-1)/vlen, false);
+    const bool direct=contiguous && (n_bunch==n_simul);
+    // A rowwise plan handles the interleaved complex layout directly.
+    // Use this for cache-sized batches. Streaming large arrays through
+    // the direct kernel can cost more than packing. Require enough real
+    // samples in one SIMD group to offset the direct kernel's scratch padding.
+    if (rowwise && (len>=256) && (len<=8192) && (vlen*sizeof(T)>=32)
+        && (nrows>=2) && (min(vlen,nrows)>4095/sizeof(T)/len)
+        && (in.size()<=cache_info().l2/sizeof(Tin)))
+      {
+      scratch_base::scoped_cache cache;
+      multi_iter<64> it(in, out, axis, sched.num_threads(), sched.thread_num());
+      while (it.remaining())
+        {
+        it.advance(1);
+        auto src = &in.raw(it.iofs(0));
+        auto dst = &out.raw(it.oofs(0));
+        if constexpr (r2c) splan->exec_r2c(src, dst, fct, forward);
+        else splan->exec_c2r(src, dst, fct, forward);
+        }
+      return;
+      }
     multi_iter<64> it(in, out, axis, sched.num_threads(), sched.thread_num());
+    // When there is only one group, cap both data and work at its width.
+    const size_t storage_lines=(n_bunch==n_simul) ? min(n_simul,it.remaining())
+      : nrows;
+    TmpStorage<T,T> storage(storage_lines, direct ? len : blen,
+      max(plan->bufsize(), splan->bufsize()), (n_bunch+vlen-1)/vlen, false);
     walk_lines(it, storage, n_simul, n_bunch, [&](auto &st, auto nvec)
       {
       using T2 = typename decay_t<decltype(st)>::datatype;
       T2 *dbuf=st.dataBuf(), *tbuf=st.transformBuf();
       size_t dstr=st.data_stride();
-      auto cbuf = reinterpret_cast<Cmplx<T2> *>(dbuf+len+(len&1));
       const auto &lplan = is_same_v<T2,T> ? *splan : *plan;
+      if constexpr (!is_same_v<T2,T> && is_same_v<decltype(nvec),one_t>)
+        if (direct)
+          {
+          // The public complex array is std::complex<T>, whose real/imaginary
+          // components can be accessed as alternating elements of T.
+          constexpr size_t lanes=T2::size();
+          if constexpr (r2c)
+            {
+            copy_input(it, in, dbuf);
+            auto res=lplan.exec(dbuf, tbuf, T(1), true);
+            array<T *,lanes> rows;
+            auto ptr=reinterpret_cast<T *>(out.data());
+            for (size_t lane=0; lane<lanes; ++lane) rows[lane]=ptr+2*it.oofs(lane,0);
+            transpose_halfcomplex<true,T2>(res, rows, len, fct, forward ? fct : -fct);
+            }
+          else
+            {
+            array<const T *,lanes> rows;
+            auto ptr=reinterpret_cast<const T *>(in.data());
+            for (size_t lane=0; lane<lanes; ++lane) rows[lane]=ptr+2*it.iofs(lane,0);
+            transpose_halfcomplex<false,T2>(dbuf, rows, len, fct, forward ? -fct : fct);
+            auto res=lplan.exec(dbuf, tbuf, T(1), false);
+            copy_output(it, res, out);
+            }
+          return;
+          }
+      auto cbuf = direct ? nullptr : reinterpret_cast<Cmplx<T2> *>(dbuf+len+(len&1));
       if constexpr (r2c)
         {
         if constexpr (is_same_v<T2,T>)  // a single contiguous line: repack straight into the array

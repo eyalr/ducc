@@ -443,6 +443,31 @@ def test_multi_iter_bug():
     fft.c2c(a[::2],axes=(0,),nthreads=8)
 
 
+@pmp("dtype", dtypes)
+@pmp("n,rows", [(256, 9), (400, 9), (1024, 9), (512, 2), (512, 1)])
+@pmp("inorm", [0, 1, 2])
+def test_real_contiguous_rows(dtype, n, rows, inorm):
+    rng = np.random.default_rng(69)
+    x = rng.standard_normal((rows, n)).astype(dtype)
+    for forward in (True, False):
+        # Padded rows in reverse order, with the real and complex views
+        # sharing storage as they do in an in-place transform.
+        buf = np.full((rows, n//2+3), 37+19j, dtype=ctype[dtype])[::-1]
+        spec = buf[:, :n//2+1]
+        real = buf.view(dtype)[:, :n]
+        real[:] = x
+        ref = np.fft.rfft(x.astype(np.float64), axis=1,
+                          norm=("backward", "ortho", "forward")[inorm])
+        if not forward:
+            ref = ref.conj()
+        fft.r2c(real, axes=(1,), out=spec, forward=forward, inorm=inorm)
+        _assert_close(spec, ref, max(8*tol[dtype], 1e-14))
+        fft.c2r(spec, axes=(1,), out=real, forward=not forward,
+                inorm=2-inorm, lastsize=n)
+        _assert_close(real, x, 8*tol[dtype])
+        np.testing.assert_array_equal(buf[:, n//2+1:], 37+19j)
+
+
 @pmp("shp", shapes2D+shapes3D)
 def test_inplace_r2c_c2r(shp):
     shpc = list(shp)
@@ -455,3 +480,47 @@ def test_inplace_r2c_c2r(shp):
     fft.r2c(bufr, out=buf)
     fft.c2r(buf, out=bufr,inorm=2, lastsize=shp[-1], forward=False)
     _assert_close(ref, bufr, 1e-12)
+
+
+@pmp("dtype,ctype", [(np.float32, np.complex64), (np.float64, np.complex128)])
+@pmp("length", [1, 2, 17, 200, 240, 441, 500, 1000])
+@pmp("inplace", [False, True])
+def test_real_fft_batched_repacking(dtype, ctype, length, inplace):
+    rng = np.random.default_rng(6120)
+    rows, bins = 19, length // 2 + 1
+    guard = ctype(13 + 7j)
+    storage = np.full((rows + 2, bins + 2), guard, dtype=ctype)
+    spectrum = storage[1:-1, 1:-1]
+    if inplace:
+        real = spectrum.view(dtype)[:, :length]
+    else:
+        real = np.empty((rows, length + 2), dtype=dtype)[:, 1:-1]
+    sample = rng.normal(size=real.shape).astype(dtype)
+    rtol, atol = (3e-6, 2e-5) if dtype == np.float32 else (2e-13, 1e-12)
+    norms = ("backward", "ortho", "forward")
+
+    for inorm, norm in enumerate(norms):
+        for forward in (True, False):
+            real[...] = sample
+            expected = np.fft.rfft(sample, axis=-1, norm=norm)
+            if not forward:
+                expected = expected.conj()
+            fft.r2c(real, axes=(-1,), forward=forward, inorm=inorm, out=spectrum)
+            assert_allclose(spectrum, expected, rtol=rtol, atol=atol)
+            assert np.all(storage[[0, -1], :] == guard)
+            assert np.all(storage[:, [0, -1]] == guard)
+
+            # Inverse transforms must discard imaginary DC and even-length Nyquist.
+            spectrum[:, 0].imag = 3
+            if length % 2 == 0:
+                spectrum[:, -1].imag = 5
+            expected = np.fft.irfft(
+                spectrum.conj() if forward else spectrum,
+                n=length, axis=-1, norm=norms[2-inorm],
+            )
+            fft.c2r(spectrum, axes=(-1,), lastsize=length, forward=forward,
+                    inorm=inorm, out=real)
+            inverse_atol = max(atol, 8 * np.finfo(dtype).eps * np.max(np.abs(expected)))
+            assert_allclose(real, expected, rtol=rtol, atol=inverse_atol)
+            assert np.all(storage[[0, -1], :] == guard)
+            assert np.all(storage[:, [0, -1]] == guard)

@@ -64,6 +64,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string>
 #include <complex>
 #include <algorithm>
+#include <utility>
 #include "ducc0/infra/error_handling.h"
 #include "ducc0/infra/aligned_array.h"
 #include "ducc0/infra/mav.h"
@@ -370,10 +371,21 @@ class scratch_base
   private:
     static constexpr size_t maxkeep = (size_t(1)<<28);
     aligned_array<unsigned char> tmp;
-    aligned_array<unsigned char> &kept()
+    static aligned_array<unsigned char> &kept()
       { static thread_local aligned_array<unsigned char> kept_; return kept_; }
     unsigned char * &ptr()
       { static thread_local unsigned char *ptr_; return ptr_; }
+
+  public:
+    // Share scratch between successive lines of one batch, without growing
+    // the thread's persistent buffer. Restore any prior cache on scope exit.
+    class scoped_cache
+      {
+        aligned_array<unsigned char> saved;
+      public:
+        scoped_cache() : saved(std::move(kept())) {}
+        ~scoped_cache() { kept() = std::move(saved); }
+      };
 
   protected:
     scratch_base(size_t n)
