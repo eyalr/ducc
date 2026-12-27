@@ -2183,7 +2183,10 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
       auto res = pass->exec(b, ch, ch+M*pass->needs_copy(), fwd, nthreads);
       if (res!=b) copy_n(res, M, b);
       }
-    size_t numpy_bufsize() const { return N+pass->bufsize()+2*4096/sizeof(Tcs); }
+    // As in pocketfft_c, reserve space for the complex plan, its optional
+    // copy and the offset applied to its workspace.
+    size_t numpy_bufsize() const
+      { return (N/2)*pass->needs_copy()+pass->bufsize()+4096/sizeof(Tcs); }
     /* f(lo, hi) on the pairs (i, N/2-i), lo<=i<hi, for all 1<=i<=N/4. If the
        sub-transform runs on several threads, so do these loops: otherwise the
        threads read their input from the cache of one core (Zen 4, c2r of
@@ -2240,7 +2243,8 @@ template <typename Tfs> class rfftp_complexify: public rfftpass_impl<rfftp_compl
     virtual bool exec_c2r(const Tcs *in, Tfs *out, Tfs fct, bool conj, size_t nthreads) const
       {
       const size_t M = N/2;
-      scratch_space<Tcs> sbuf(numpy_bufsize());
+      // Keep the reconstructed input ahead of the complex FFT workspace.
+      scratch_space<Tcs> sbuf(M+numpy_bufsize());
       Tcs *c = sbuf.data(), *rest = c+M;
       const Tfs s = conj ? Tfs(-1) : Tfs(1);
       c[0] = Tcs(fct*(in[0].r+in[M].r), fct*(in[0].r-in[M].r));
