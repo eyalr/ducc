@@ -774,7 +774,7 @@ class PyRollingLogMel : public RollingContext
       constexpr size_t width=32;
       const auto cols=history.shape(1);
       const Acc scale=Acc(1)/Acc(pool_size);
-      // Each tile revisits the same rows and accumulates its bands chronologically.
+      // Each band tile starts at the same ring row and walks the group in order.
       for (size_t begin=0; begin<cols; begin+=width)
         {
         const auto count=min(width, cols-begin);
@@ -790,7 +790,7 @@ class PyRollingLogMel : public RollingContext
         for (size_t k=0; k<count; ++k)
           dest[begin+k]=T(sums[k]*scale);
         }
-      const auto tail=nframes-row;
+      const auto tail=nframes-row;  // Advance the ring cursor once per group.
       row=pool_size<tail ? row+pool_size : pool_size-tail;
       }
 
@@ -799,7 +799,7 @@ class PyRollingLogMel : public RollingContext
       size_t row, size_t pool_size, const Transform &transform) const
       {
       const auto cols=history.shape(1);
-      if (pool_size>32)
+      if (pool_size>32)  // Limit rounding error for long groups.
         {
         for (size_t group=0; group<dst.shape(0); ++group)
           pool_wide(history, dst.data()+group*cols, row, pool_size, transform);
@@ -821,7 +821,7 @@ class PyRollingLogMel : public RollingContext
           dest[k]*=scale;
         }
       }
-
+    // Keep the ring in raw log units so the peak can expire when a frame leaves.
     template<typename T> py::object run(const State<T> &state, const py::object &a,
       size_t pool_size, const py::object &out)
       {
@@ -836,7 +836,7 @@ class PyRollingLogMel : public RollingContext
       const auto start=advance(history, state.scratch, clip, [&](const auto &input, const auto &rows)
         { state.bank.apply(input, state.window, hop, rows, log_floor, nthreads); });
       const auto &dst=rolling_destination(output, shape);
-      const auto first=(nframes-start)*cols;
+      const auto first=(nframes-start)*cols;  // Values from the oldest frame to wraparound.
       if (!top_db)
         {
         if (pool_size==1)
