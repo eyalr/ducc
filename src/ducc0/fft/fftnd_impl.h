@@ -1015,7 +1015,7 @@ template<typename T> void c2c_fourstep(const cfmav<Cmplx<T>> &in,
   {
   const size_t n=in.shape(axis), n2=n/n1, nd=in.ndim();
   const ptrdiff_t si=in.stride(axis), so=out.stride(axis);
-  // step 1
+  // Step 1: transform rows j2 + j1*n2 along j1, then apply twiddle roots[k1*j2].
   UnityRoots<T,Cmplx<T>> roots(n);
   shape_t shp1(in.shape());
   shp1[axis] = n1;
@@ -1035,8 +1035,8 @@ template<typename T> void c2c_fourstep(const cfmav<Cmplx<T>> &in,
     };
   if (transform_rows && (in.data()==out.data() || dense_arrays_disjoint(in, out)))
     {
-    // In this layout each residue selects a disjoint set of full rows.
-    // Schedule residues together and apply their twiddles in FFT scratch.
+    // Each residue j2 owns a disjoint set of full rows. Parallelize over
+    // residues here and run the transforms within each residue serially.
     const size_t nth = min(n2, util::thread_count(nthreads, in, axis,
       fft1d_max_simdlen<T>, sizeof(Cmplx<T>)));
     execParallel(n2, nth, [&](size_t lo, size_t hi) { step1(lo, hi, 1); });
@@ -1701,8 +1701,8 @@ template<typename T> size_t c2r_stripe_width(const cfmav<complex<T>> &in,
   const size_t rows=in.size()/bins;
   const size_t l2_elems=cache_info().l2/sizeof(complex<T>);
   if (in.size()/2<=l2_elems || !dense_arrays_disjoint(in, out)) return 0;
-  // Each slab has all the samples needed by the complex transforms. Keep
-  // enough adjacent bins for the strided kernels and fit the slab in cache.
+  // A slab spans every complex transform axis and slices only the last axis.
+  // Keep enough adjacent bins for the strided kernels while fitting in cache.
   const size_t budget=min({l2_elems, size_t(1024*1024)/sizeof(complex<T>), in.size()/4});
   const size_t width=(budget/rows)/16*16;
   if (width<32) return 0;
@@ -1716,8 +1716,8 @@ template<typename T> DUCC0_NOINLINE void c2r_stripes(const cfmav<complex<T>> &in
   {
   using C=Cmplx<T>;
   const size_t axis=axes.back(), bins=in.shape(axis), len=out.shape(axis);
-  // Fold a short tail into the preceding tile and keep every other tile a
-  // multiple of the SIMD widths.
+  // Merge a tail shorter than 16 bins into the preceding slab. All slabs
+  // before the last keep a multiple of 16 bins for SIMD.
   const size_t nslabs=bins/width+(bins%width>=16);
   const size_t last_width=bins-(nslabs-1)*width;
   size_t nworkers=1;
@@ -1745,9 +1745,9 @@ template<typename T> DUCC0_NOINLINE void c2r_stripes(const cfmav<complex<T>> &in
       const cfmav<C> input(src+first, shape, in.stride());
       const vfmav<C> slab(tmp, shape, tmp.stride());
       general_nd_axes<pocketfft_c<T>>(input, slab, complex_axes, T(1), 1, ExecC2C{forward});
-
-      // FFTPACK stores DC and Nyquist as single reals and the ordinary bins
-      // as consecutive real and imaginary values.
+      // Pack scaled bins into disjoint slots for the final in-place FFTPACK
+      // transform. DC and even-length Nyquist each take one real slot.
+      // Ordinary bin k takes the real/imaginary pair at 2*k-1 and 2*k.
       const size_t middle_begin=max<size_t>(first,1), middle_end=min(last, bins-(!(len&1)));
       multi_iter<1> rows(slab, out, axis, 1, 0);
       while (rows.remaining())
