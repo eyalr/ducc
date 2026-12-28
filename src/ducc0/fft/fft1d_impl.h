@@ -1078,8 +1078,8 @@ template <typename Tfs> class cfftpg: public cfftpass<Tfs>
     POCKETFFT_EXEC_DISPATCH
   };
 
-// The scalar radix-4 pass writes to the second workspace block, so its
-// input may occupy the first block. Keep this test shared with make_pass.
+// Share the SIMD plan's size test with Bluestein so its workspace layout
+// matches the plan selected by make_pass.
 template<typename Tfs> constexpr bool use_vecpass(size_t n)
   { return simd_exists<Tfs,4> && (n>300) && (n<=100000) && ((n&3)==0); }
 
@@ -1098,12 +1098,12 @@ template <typename Tfs> class cfftpblue: public cfftpass<Tfs>
     static size_t conv_size(size_t n, bool vectorize)
       {
       auto len = util1d::good_size_cmplx(2*n-1);
-      // For a single transform, prefer a 5-smooth length that enables
-      // cfftp_vecpass. The 32K cap avoids exceeding the FFT plan cache limit.
+      // Try a 5-smooth multiple of four when the default length misses the
+      // SIMD plan. Cap the alternative to limit the cached plan footprint.
       if constexpr (simd_exists<Tfs,4>)
         if (vectorize && (len&3) && (len>300) && (len<=32768))
           {
-          // The two endpoint chirps agree at lag +/-(n-1).
+          // At length 2*n-2, lags +(n-1) and -(n-1) coincide and have equal chirps.
           auto alt = util1d::good_size_real(2*(n-1),4);
           if (use_vecpass<Tfs>(alt) && (alt<=32768)) return alt;
           }
@@ -1228,8 +1228,8 @@ template <typename Tfs> class cfftpblue: public cfftpass<Tfs>
         bkf[i] = res[i];
 
       need_cpy = l1>1;
-      // During execution the chirped samples can use the first vector
-      // workspace block. The radix-4 pass reads them before it is reused.
+      // The scalar radix-4 pass reads akf and writes to the second SIMD
+      // block before packing, so akf can share the first block.
       suboffset = (vectorize && use_vecpass<Tfs>(ip2)) ?
         0 : ip2*(1+subplan->needs_copy());
       bufsz = suboffset + subplan->bufsize();
@@ -1722,8 +1722,8 @@ template <size_t vlen, typename Tfs> class cfftp_vecpass: public cfftpass<Tfs>
       static const auto ticv = tidx<Tcv *>();
       auto res2 = static_cast<Tcv *>(vpass->exec(ticv,
         cc2, ch2, buf2, fwd, nthreads));
-// Bluestein may pass cc == sbuf. Read the entire group before writing
-// it back. Alignment rounding can only move cc2 forward relative to cc.
+      // With cc == sbuf, res2 starts at or after cc. Walk forward and read
+      // each full SIMD group before its scalar stores can overwrite it.
       for (size_t i=0; i<ip/vlen; ++i)
         {
         Tcv tmp = res2[i];
